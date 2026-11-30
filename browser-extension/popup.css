@@ -1,0 +1,9 @@
+html { color-scheme: light dark; }
+body { margin: 0; min-width: 260px; padding: 16px; font: 13px system-ui, sans-serif; }
+h1 { margin: 0 0 8px; font-size: 17px; }
+p { margin: 0 0 12px; line-height: 1.5; }
+label { display: grid; gap: 3px; margin-bottom: 10px; }
+label span { opacity: .7; }
+input, button { box-sizing: border-box; width: 100%; padding: 7px 9px; border: 1px solid #8994a880; border-radius: 7px; font: inherit; }
+button { cursor: pointer; }
+#submit { background: #2453b3; color: white; border: none; }

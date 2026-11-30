@@ -1,0 +1,26 @@
+appId: org.sigmadesk.desktop
+productName: Sigma Desk
+directories:
+  output: release
+asar: false
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - assets/sigma-desk.png
+  - LICENSE
+  - THIRD_PARTY_NOTICES.md
+  - '!**/*.map'
+win:
+  icon: assets/sigma-desk.ico
+  target:
+    - target: nsis
+      arch: x64
+  artifactName: Sigma-Desk-${version}-windows-x64-setup.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Sigma Desk
+  installerIcon: assets/sigma-desk.ico
+  uninstallerIcon: assets/sigma-desk.ico

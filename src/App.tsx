@@ -1,0 +1,3159 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { TitleBar } from './components/TitleBar';
+import { IconRail } from './components/IconRail';
+import { Sidebar } from './components/Sidebar';
+import { ChatView } from './components/ChatView';
+import { RightPanel, type RightPanelHandle } from './components/RightPanel';
+import { ImageContextMenu } from './components/ImageContextMenu';
+import { SettingsSidebar, type CodexSettingsTab } from './components/SettingsSidebar';
+import { ExtensionsSidebar } from './components/ExtensionsSidebar';
+import { SettingsView } from './components/SettingsView';
+import { PluginsView, type ExtensionTab } from './components/PluginsView';
+import { AutomationsView } from './components/AutomationsView';
+import { CreateProjectModal } from './components/CreateProjectModal';
+import { closeStreamWindow, recordStreamDelta, settleTelemetry, startTelemetry } from './thread-telemetry';
+import { flushRunCommentary, removeRunCommentaryEcho } from './run-log';
+import { nativeSkillInvocation } from './skill-activity';
+import type { BrowserTabInfo } from '../electron/browser-protocol';
+import type {
+  ActiveNavSection,
+  AgentEngine,
+  AppSettings,
+  AppStoreData,
+  AssistantStep,
+  AttachmentItem,
+  AutomationItem,
+  CodeReviewRefs,
+  CodeReviewTarget,
+  ExtensionUIDialogRequest,
+  GitChangedFile,
+  MediaModelKind,
+  MediaSendOverride,
+  PermissionMode,
+  PiModel,
+  PiRuntimeStatus,
+  PlanChecklistItem,
+  RightPanelTab,
+  ThreadItem,
+  ThreadRuntimeData,
+  ToolActivity,
+  TurnChangesRecord,
+  UIMessage,
+  VoiceSettings,
+} from './types/pi';
+
+interface CachedEngineModels {
+  models: PiModel[];
+  defaultModel: PiModel | null;
+  thinkingLevels: string[];
+  updatedAt: number;
+}
+
+interface CodeReviewFlow {
+  projectId: string;
+  projectPath: string;
+  sourceThreadId?: string;
+  engine: AgentEngine;
+  instructions: string;
+  recordId?: string;
+  refs: CodeReviewRefs;
+  phase: 'scope' | 'base' | 'commit';
+  request: ExtensionUIDialogRequest;
+}
+
+const reviewScopeLabels = {
+  worktree: '审查未提交的变更',
+  base: '与基准分支比较',
+  commit: '审查指定提交',
+  turn: '审查本对话的历史变更',
+};
+
+function reviewQuestion(question: string, options: Array<{ label: string; description?: string }>, allowCustom = false): ExtensionUIDialogRequest {
+  return {
+    id: `desk-review-${crypto.randomUUID()}`,
+    method: 'question',
+    title: '代码审查',
+    questions: [{ id: 'review', question, options, allowCustom, secret: false }],
+  };
+}
+
+const ENGINE_MODELS_CACHE_KEY = 'pi_desk_engine_models_cache_v1';
+const EMPTY_ATTACHMENTS: AttachmentItem[] = [];
+const EMPTY_GIT_FILES: GitChangedFile[] = [];
+const EMPTY_TURN_CHANGES: TurnChangesRecord[] = [];
+
+function loadEngineModelsCache(): Record<string, CachedEngineModels> {
+  try {
+    const raw = window.localStorage.getItem(ENGINE_MODELS_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveEngineModelsCache(cache: Record<string, CachedEngineModels>): void {
+  try {
+    window.localStorage.setItem(ENGINE_MODELS_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function createEmptyRuntimeData(): ThreadRuntimeData {
+  return {
+    messages: [],
+    availableModels: [],
+    currentModel: null,
+    thinkingLevel: 'medium',
+    availableThinkingLevels: ['off', 'low', 'medium', 'high'],
+    stats: null,
+    commands: [],
+    isStreaming: false,
+    isCompacting: false,
+    queuedSteering: [],
+    queuedFollowUp: [],
+    pendingDialogs: [],
+    loaded: false,
+  };
+}
+
+function extractTextFromContent(content: any): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('');
+}
+
+function lastToolBlockIndex(content: unknown): number {
+  if (!Array.isArray(content)) return -1;
+  for (let i = content.length - 1; i >= 0; i--) {
+    if (content[i]?.type === 'toolCall') return i;
+  }
+  return -1;
+}
+
+function extractThinkingFromContent(content: any): string {
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((b) => b && b.type === 'thinking' && typeof b.thinking === 'string')
+    .map((b) => b.thinking)
+    .join('\n');
+}
+
+function normalizePlanSteps(raw: any): PlanChecklistItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PlanChecklistItem[] = [];
+  for (const s of raw) {
+    const title = String(s?.title || s?.step || s?.content || '').trim();
+    if (!title) continue;
+    const rawSt = String(s?.status || 'pending').toLowerCase();
+    const status: PlanChecklistItem['status'] =
+      rawSt === 'completed' || rawSt === 'done'
+        ? 'done'
+        : rawSt === 'in_progress' || rawSt === 'inprogress' || rawSt === 'running'
+          ? 'in_progress'
+          : rawSt === 'failed' || rawSt === 'error'
+            ? 'failed'
+            : rawSt === 'skipped' || rawSt === 'cancelled'
+              ? 'skipped'
+              : 'pending';
+    out.push({ title, status });
+  }
+  return out;
+}
+
+function extractImagesFromContent(content: any): Array<{ data: string; mimeType: string }> {
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter((b) => b && b.type === 'image' && typeof b.data === 'string')
+    .map((b) => ({ data: b.data, mimeType: b.mimeType || 'image/png' }));
+}
+
+function mapPiAgentMessagesToUI(rawMessages: any[]): UIMessage[] {
+  const result: UIMessage[] = [];
+  const toolResultByCallId = new Map<
+    string,
+    { output: string; isError: boolean; images: Array<{ data: string; mimeType: string }> }
+  >();
+
+  for (const m of rawMessages) {
+    if (m?.role === 'toolResult' && m.toolCallId) {
+      toolResultByCallId.set(m.toolCallId, {
+        output: extractTextFromContent(m.content),
+        isError: Boolean(m.isError),
+        images: extractImagesFromContent(m.content),
+      });
+    }
+  }
+
+  let lastUserTs: number | null = null;
+
+  for (let i = 0; i < rawMessages.length; i++) {
+    const m = rawMessages[i];
+    if (!m || m.role === 'system' || m.role === 'toolResult') continue;
+
+    if (m.role === 'user') {
+      const ts = m.timestamp ?? Date.now();
+      const text = extractTextFromContent(m.content);
+      lastUserTs = typeof m.timestamp === 'number' ? m.timestamp : null;
+      result.push({
+        id: `hist_u_${i}_${m.timestamp ?? i}`,
+        role: 'user',
+        text,
+        invokedSkill: m.sigmaInvokedSkill ?? nativeSkillInvocation(text)?.[1],
+        images: extractImagesFromContent(m.content),
+        timestamp: ts,
+      });
+    } else if (m.role === 'assistant') {
+      const lastToolIndex = lastToolBlockIndex(m.content);
+      const text = extractTextFromContent(lastToolIndex < 0 ? m.content : m.content.slice(lastToolIndex + 1));
+      const thinking = extractThinkingFromContent(m.content);
+      const tools: ToolActivity[] = [];
+      const toolImages: Array<{ data: string; mimeType: string }> = [];
+      const turnSteps: AssistantStep[] = [];
+      let turnPlanSteps: PlanChecklistItem[] | undefined;
+
+      if (Array.isArray(m.content)) {
+        for (let bIdx = 0; bIdx < m.content.length; bIdx++) {
+          const b = m.content[bIdx];
+          if (b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
+            turnSteps.push({ kind: 'thought', id: `hist_th_${i}_${bIdx}`, text: b.thinking });
+          } else if (b?.type === 'text' && bIdx < lastToolIndex && typeof b.text === 'string' && b.text.trim()) {
+            turnSteps.push({ kind: 'commentary', id: `hist_note_${i}_${bIdx}`, text: b.text });
+          } else if (b?.type === 'toolCall') {
+            const res = toolResultByCallId.get(b.id);
+            const id = b.id || `tc_${i}_${bIdx}`;
+            const toolArgs = b.arguments ?? {};
+            tools.push({
+              id,
+              name: b.name || 'tool',
+              args: toolArgs,
+              status: res ? (res.isError ? 'error' : 'done') : 'done',
+              output: res?.output,
+            });
+            if (
+              /^(update_steps|update_plan|todo_write|todowrite|write_todos)$/i.test(
+                String(b.name || '')
+              ) &&
+              toolArgs &&
+              typeof toolArgs === 'object'
+            ) {
+              const parsedSteps = normalizePlanSteps(
+                (toolArgs as any).steps ||
+                  (toolArgs as any).plan ||
+                  (toolArgs as any).todos ||
+                  (toolArgs as any).entries
+              );
+              if (parsedSteps.length > 0) turnPlanSteps = parsedSteps;
+            }
+            if (res?.images?.length) toolImages.push(...res.images);
+            turnSteps.push({ kind: 'tool', id: `hist_st_${id}`, toolId: id });
+          }
+        }
+      }
+
+      const turnDurationMs =
+        lastUserTs != null && typeof m.timestamp === 'number' && m.timestamp > lastUserTs
+          ? Math.max(1000, m.timestamp - lastUserTs)
+          : undefined;
+
+      // Merge consecutive assistant tool-loop turns into one clean Codex timeline turn
+      const prev = result[result.length - 1];
+      if (prev && prev.role === 'assistant' && prev.tools && prev.tools.length > 0) {
+        const mergedSteps = [...(prev.steps ?? [])];
+        if (prev.text.trim()) {
+          mergedSteps.push({
+            kind: 'commentary',
+            id: `hist_mid_${i}`,
+            text: prev.text.trim(),
+          });
+        }
+        mergedSteps.push(...turnSteps);
+        prev.text = text;
+        prev.thinking = [prev.thinking, thinking].filter(Boolean).join('\n\n');
+        prev.tools = [...prev.tools, ...tools];
+        prev.steps = mergedSteps;
+        if (turnPlanSteps && turnPlanSteps.length > 0) {
+          prev.planSteps = turnPlanSteps;
+        }
+        if (toolImages.length > 0) {
+          prev.images = [...(prev.images ?? []), ...toolImages];
+        }
+        prev.timestamp = m.timestamp ?? prev.timestamp;
+        if (turnDurationMs != null) prev.durationMs = turnDurationMs;
+        prev.isError = m.stopReason === 'error';
+        prev.errorMessage = m.errorMessage;
+        prev.modelLabel = m.responseModel || m.model || prev.modelLabel;
+      } else {
+        result.push({
+          id: `hist_a_${i}_${m.timestamp ?? i}`,
+          role: 'assistant',
+          text,
+          thinking,
+          tools,
+          steps: turnSteps.length > 0 ? turnSteps : undefined,
+          planSteps: turnPlanSteps,
+          images: toolImages.length > 0 ? toolImages : undefined,
+          timestamp: m.timestamp ?? Date.now(),
+          durationMs: turnDurationMs,
+          isError: m.stopReason === 'error',
+          errorMessage: m.errorMessage,
+          modelLabel: m.responseModel || m.model,
+        });
+      }
+    } else if (m.role === 'bashExecution') {
+      result.push({
+        id: `hist_b_${i}_${m.timestamp ?? i}`,
+        role: 'bash',
+        text: m.output ?? '',
+        bashCommand: m.command ?? '',
+        bashExitCode: m.exitCode,
+        timestamp: m.timestamp ?? Date.now(),
+      });
+    } else if (m.role === 'compactionSummary') {
+      result.push({
+        id: `hist_c_${i}_${m.timestamp ?? i}`,
+        role: 'compaction',
+        text: m.summary ?? '',
+        timestamp: m.timestamp ?? Date.now(),
+      });
+    }
+  }
+  return result;
+}
+
+export const App: React.FC = () => {
+  const [store, setStore] = useState<AppStoreData | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('pi-desk:sidebar-width'));
+    return Number.isFinite(saved) && saved >= 200 && saved <= 480 ? saved : 264;
+  });
+  const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('pi-desk:right-width'));
+    return Number.isFinite(saved) && saved >= 260 && saved <= 620 ? saved : 340;
+  });
+  const [resizingPane, setResizingPane] = useState<'left' | 'right' | null>(null);
+  const [activeSection, setActiveSection] = useState<ActiveNavSection>('chat');
+  const [extensionsTab, setExtensionsTab] = useState<ExtensionTab>('plugins');
+  const [inspectPluginRequest, setInspectPluginRequest] = useState<{
+    pluginId: string;
+    nonce: number;
+  } | null>(null);
+  const [settingsTab, setSettingsTab] = useState<CodexSettingsTab>('account');
+  const [settingsSearch, setSettingsSearch] = useState('');
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [isDraftNewChat, setIsDraftNewChat] = useState(false);
+  const creatingDraftRequest = useRef<symbol | null>(null);
+  const startingFirstPrompts = useRef(new Map<string, { cancelled: boolean }>());
+  const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
+  const [draftNewChatText, setDraftNewChatText] = useState('');
+  const [draftBrowserTarget, setDraftBrowserTarget] = useState<BrowserTabInfo | null>(null);
+  const [draftPermissionMode, setDraftPermissionMode] = useState<PermissionMode>('full');
+  const [draftEngine, setDraftEngine] = useState<AgentEngine>('pi');
+  const [projectPickerOpenSignal, setProjectPickerOpenSignal] = useState(0);
+  const [createProjectModalOpen, setCreateProjectModalOpen] = useState(false);
+  const [navHistory, setNavHistory] = useState<string[]>([]);
+  const [navIndex, setNavIndex] = useState(-1);
+
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('newtab');
+  const [rightPanelExpanded, setRightPanelExpanded] = useState(false);
+  const rightPanelRef = useRef<RightPanelHandle>(null);
+  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
+  const [gitReviewRequest, setGitReviewRequest] = useState(0);
+  const [reviewSource, setReviewSource] = useState<'turn' | 'git'>('turn');
+  const [reviewSelection, setReviewSelection] = useState<{ threadId: string; recordId: string } | null>(null);
+  const [codeReviewFlow, setCodeReviewFlow] = useState<CodeReviewFlow | null>(null);
+  const codeReviewRequest = useRef(0);
+  const [turnChangesByThread, setTurnChangesByThread] = useState<Record<string, TurnChangesRecord[]>>({});
+  const turnChangesRequests = useRef(new Map<string, number>());
+  const refreshTurnChanges = useCallback(async (threadId: string) => {
+    const requests = turnChangesRequests.current;
+    const request = (requests.get(threadId) ?? 0) + 1;
+    requests.set(threadId, request);
+    try {
+      const records = await window.piDesktop?.getTurnChanges(threadId);
+      if (records && requests.get(threadId) === request) {
+        setTurnChangesByThread((prev) => ({ ...prev, [threadId]: records }));
+      }
+    } catch { /* Keep the last successful result. */ }
+  }, []);
+
+  const [runtimes, setRuntimes] = useState<Record<string, ThreadRuntimeData>>({});
+  const [statuses, setStatuses] = useState<Record<string, PiRuntimeStatus>>({});
+  const [providerDisplayNames, setProviderDisplayNames] = useState<Record<string, string>>({});
+  const [engineModelsCache, setEngineModelsCache] = useState<Record<string, CachedEngineModels>>(
+    () => loadEngineModelsCache()
+  );
+  const [hydratingThreadIds, setHydratingThreadIds] = useState<Record<string, boolean>>({});
+  const storeThreadsRef = useRef<ThreadItem[]>([]);
+  useEffect(() => {
+    storeThreadsRef.current = store?.threads ?? [];
+  }, [store?.threads]);
+
+  const updateEngineModelsCache = useCallback(
+    (engineId: string, models: PiModel[], defaultModel: PiModel | null, thinkingLevels?: string[]) => {
+      if (!engineId || models.length === 0) return;
+      setEngineModelsCache((prev) => {
+        const next: Record<string, CachedEngineModels> = {
+          ...prev,
+          [engineId]: {
+            models,
+            defaultModel: defaultModel ?? prev[engineId]?.defaultModel ?? models[0] ?? null,
+            thinkingLevels:
+              thinkingLevels && thinkingLevels.length > 0
+                ? thinkingLevels
+                : prev[engineId]?.thinkingLevels ?? ['off', 'low', 'medium', 'high'],
+            updatedAt: Date.now(),
+          },
+        };
+        saveEngineModelsCache(next);
+        return next;
+      });
+    },
+    []
+  );
+  const [gitSnapshot, setGitSnapshot] = useState<{
+    projectId: string;
+    path: string;
+    isGitRepo: boolean;
+    branch: string;
+    files: GitChangedFile[];
+  }>();
+  const gitRequestId = useRef(0);
+  const [pendingGitProjects, setPendingGitProjects] = useState<Set<string>>(() => new Set());
+  const [draftByThread, setDraftByThread] = useState<Record<string, string>>({});
+  const [attachmentsByThread, setAttachmentsByThread] = useState<Record<string, AttachmentItem[]>>({});
+  const attachmentDraftKey = isDraftNewChat ? '' : activeThreadId ?? '';
+  const setDraftAttachments = useCallback<React.Dispatch<React.SetStateAction<AttachmentItem[]>>>(
+    (update) => setAttachmentsByThread((prev) => ({
+      ...prev,
+      [attachmentDraftKey]: typeof update === 'function'
+        ? update(prev[attachmentDraftKey] ?? EMPTY_ATTACHMENTS)
+        : update,
+    })),
+    [attachmentDraftKey],
+  );
+  const [renameRequest, setRenameRequest] = useState<{ threadId: string; nonce: number } | null>(
+    null
+  );
+  const [toast, setToast] = useState<string | null>(null);
+
+  const toastTimerRef = useRef<number | null>(null);
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  const refreshStore = useCallback(async () => {
+    const data = await window.piDesktop?.getStore();
+    if (data) setStore(data);
+    return data;
+  }, []);
+
+  const refreshProviderDisplayNames = useCallback(async () => {
+    try {
+      const res = await window.piDesktop?.readPiConfigFiles();
+      const raw = res?.files?.['models.json']?.content;
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      const map: Record<string, string> = {};
+      if (parsed?.providers && typeof parsed.providers === 'object') {
+        for (const [pid, cfg] of Object.entries<any>(parsed.providers)) {
+          if (cfg && typeof cfg.name === 'string' && cfg.name.trim()) {
+            map[pid] = cfg.name.trim();
+          }
+        }
+      }
+      setProviderDisplayNames(map);
+    } catch {
+      // ignore invalid JSON
+    }
+  }, []);
+
+  // Initial bootstrap
+  useEffect(() => {
+    refreshProviderDisplayNames();
+    refreshStore().then((data) => {
+      if (data) {
+        setDraftPermissionMode(data.settings.defaultPermissionMode);
+        setDraftEngine(data.settings.defaultEngine ?? 'pi');
+      }
+      if (data && data.threads.length > 0) {
+        const sorted = [...data.threads].sort((a, b) => b.updatedAt - a.updatedAt);
+        setActiveThreadId(sorted[0].id);
+        setNavHistory([sorted[0].id]);
+        setNavIndex(0);
+      } else {
+        setIsDraftNewChat(true);
+      }
+    });
+  }, [refreshStore]);
+
+  // Subscribe to live store updates pushed from Sigma Desk local bridge (e.g. AI saved/scoped a skill or rule)
+  useEffect(() => {
+    const offStore = window.piDesktop?.onStoreChanged?.(() => {
+      void refreshStore();
+    });
+    return () => {
+      offStore?.();
+    };
+  }, [refreshStore]);
+
+  // Route clicked HTTP(S) links in chat according to Settings → Browser → openLinksIn
+  useEffect(() => {
+    const onOpenUrl = (ev: Event) => {
+      const url = (ev as CustomEvent<{ url?: string }>).detail?.url;
+      if (!url || !/^https?:\/\//i.test(url)) return;
+      const mode = store?.settings.browser?.openLinksIn ?? 'builtin';
+      if (mode === 'builtin') {
+        setActiveSection('chat');
+        setRightPanelOpen(true);
+        setRightPanelTab('newtab');
+        rightPanelRef.current?.openUrl(url);
+      } else {
+        void window.piDesktop?.openExternalUrl(url);
+      }
+    };
+    window.addEventListener('sigma:open-url', onOpenUrl);
+    return () => window.removeEventListener('sigma:open-url', onOpenUrl);
+  }, [store?.settings.browser?.openLinksIn]);
+
+  // Prevent Electron default window navigation on file/folder drag-and-drop
+  useEffect(() => {
+    const preventDrop = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', preventDrop);
+    window.addEventListener('drop', preventDrop);
+    return () => {
+      window.removeEventListener('dragover', preventDrop);
+      window.removeEventListener('drop', preventDrop);
+    };
+  }, []);
+
+  const activeThread = useMemo(
+    () => store?.threads.find((t) => t.id === activeThreadId) ?? null,
+    [store, activeThreadId]
+  );
+
+  const activeProject = useMemo(
+    () =>
+      activeThread
+        ? store?.projects.find((p) => p.id === activeThread.projectId) ?? null
+        : store?.projects[0] ?? null,
+    [store, activeThread]
+  );
+  const reviewSourceThread = !isDraftNewChat ? activeThread ?? undefined : undefined;
+  const reviewProject = reviewSourceThread
+    ? activeProject
+    : store?.projects.find((project) => project.id === draftProjectId) ??
+      (store?.projects.length === 1 ? store.projects[0] : null);
+  const activeCodeReviewFlow = reviewProject?.gitEnabled && codeReviewFlow?.projectId === reviewProject.id &&
+    codeReviewFlow.projectPath === reviewProject.path && codeReviewFlow.sourceThreadId === reviewSourceThread?.id ? codeReviewFlow : null;
+  const reviewContext = JSON.stringify([reviewProject?.id, reviewProject?.path, reviewSourceThread?.id]);
+  const reviewContextRef = useRef(reviewContext);
+  reviewContextRef.current = reviewContext;
+
+  const enabledSkillsCount = useMemo(() => {
+    if (!store) return 0;
+    const overrides = activeProject?.skillOverrides ?? {};
+    const plugins = (store.plugins ?? []).filter((plugin) => plugin.enabled).flatMap((plugin) => plugin.skills);
+    const enabled = [...store.skills, ...plugins].filter((skill) => overrides[skill.id] ?? skill.enabled);
+    return new Set(enabled.map((skill) => skill.name.toLowerCase())).size;
+  }, [store, activeProject]);
+  const enabledPluginCount = store?.plugins?.filter((plugin) => plugin.enabled).length ?? 0;
+  const enabledRulesCount = store?.rules?.filter((rule) => rule.enabled).length ?? 0;
+  const commandsExtensionVersion = JSON.stringify([
+    store?.skills.map((skill) => [skill.id, skill.updatedAt]),
+    store?.plugins?.map((plugin) => [plugin.id, plugin.enabled]),
+    activeProject?.skillOverrides,
+    store?.settings.disableExtensions,
+    activeThread?.permissionMode,
+    activeThread?.engine,
+  ]);
+  const activeRuntimeLoaded = activeThreadId ? runtimes[activeThreadId]?.loaded : false;
+  const activeRuntimeStreaming = activeThreadId ? runtimes[activeThreadId]?.isStreaming : false;
+  const fetchedExtensionCommands = useRef(new Map<string, string>());
+
+  const streamingThreadIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const [tid, rt] of Object.entries(runtimes)) {
+      if (rt.isStreaming) set.add(tid);
+    }
+    return set;
+  }, [runtimes]);
+
+  const gitState = reviewProject?.gitEnabled && gitSnapshot?.projectId === reviewProject.id && gitSnapshot.path === reviewProject.path
+    ? gitSnapshot : undefined;
+  const refreshGit = useCallback(async () => {
+    const requestId = ++gitRequestId.current;
+    if (!reviewProject?.gitEnabled) {
+      setGitSnapshot(undefined);
+      return;
+    }
+    const { id, path: projectPath } = reviewProject;
+    const res = await window.piDesktop?.getGitStatus(id).catch(() => null);
+    if (res && requestId === gitRequestId.current) {
+      setGitSnapshot({
+        projectId: id,
+        path: projectPath,
+        isGitRepo: Boolean(res.isGitRepo),
+        branch: res.branch,
+        files: res.files,
+      });
+    }
+  }, [reviewProject?.gitEnabled, reviewProject?.id, reviewProject?.path]);
+
+  // Hydrate Pi / Codex / ACP session when switching active thread
+  const hydrateThread = useCallback(
+    async (threadId: string, forceRestart = false, expectedEngine?: AgentEngine, freshThread = false) => {
+      setHydratingThreadIds((prev) => ({ ...prev, [threadId]: true }));
+      try {
+        const engineId =
+          expectedEngine ??
+          storeThreadsRef.current.find((t) => t.id === threadId)?.engine ??
+          'pi';
+
+        // Immediately paint cached messages from the local JSONL session file before spawning CLI
+        const cachedRes = freshThread ? null : await window.piDesktop
+          ?.readThreadCachedMessages(threadId)
+          .catch(() => null);
+        if (cachedRes?.messages && cachedRes.messages.length > 0) {
+          const cachedMapped = mapPiAgentMessagesToUI(cachedRes.messages);
+          if (cachedMapped.length > 0) {
+            setRuntimes((prev) => {
+              const cur = prev[threadId] ?? createEmptyRuntimeData();
+              if (cur.messages.length > 0) return prev;
+              return {
+                ...prev,
+                [threadId]: {
+                  ...cur,
+                  messages: cachedMapped,
+                },
+              };
+            });
+          }
+        }
+
+        await window.piDesktop?.connectThread(threadId, forceRestart);
+        const [stateRes, msgsRes, modelsRes, levelsRes, statsRes, cmdsRes] = await Promise.all([
+          window.piDesktop?.rpcCommand(threadId, { type: 'get_state' }).catch(() => null),
+          freshThread ? null : window.piDesktop?.rpcCommand(threadId, { type: 'get_messages' }).catch(() => null),
+          window.piDesktop?.rpcCommand(threadId, { type: 'get_available_models' }).catch(() => null),
+          window.piDesktop?.rpcCommand(threadId, { type: 'get_available_thinking_levels' }).catch(() => null),
+          window.piDesktop?.rpcCommand(threadId, { type: 'get_session_stats' }).catch(() => null),
+          window.piDesktop?.rpcCommand(threadId, { type: 'get_commands' }).catch(() => null),
+        ]);
+
+        const mappedMessages = msgsRes?.messages
+          ? mapPiAgentMessagesToUI(msgsRes.messages)
+          : null;
+
+        const nextModel = stateRes?.model ?? null;
+        const nextModels: PiModel[] = modelsRes?.models ?? [];
+        const matchedMeta = nextModel
+          ? nextModels.find(
+              (m: any) => m.provider === nextModel.provider && m.id === nextModel.id
+            )
+          : null;
+        const supportsReasoning = Boolean(nextModel?.reasoning || matchedMeta?.reasoning);
+        const rawLevels: string[] | undefined = Array.isArray(levelsRes?.levels)
+          ? levelsRes.levels
+          : undefined;
+        const resolvedLevels =
+          rawLevels && rawLevels.length > 1
+            ? rawLevels
+            : supportsReasoning
+              ? ['off', 'minimal', 'low', 'medium', 'high']
+              : rawLevels ?? ['off'];
+
+        if (nextModels.length > 0) {
+          updateEngineModelsCache(engineId, nextModels, nextModel, resolvedLevels);
+        }
+
+        setRuntimes((prev) => {
+          const existing = prev[threadId] ?? createEmptyRuntimeData();
+
+          return {
+            ...prev,
+            [threadId]: {
+              ...existing,
+              messages: mappedMessages ?? existing.messages,
+              currentModel: nextModel ?? existing.currentModel,
+              thinkingLevel: stateRes?.thinkingLevel ?? existing.thinkingLevel ?? 'medium',
+              isStreaming: freshThread ? existing.isStreaming : Boolean(stateRes?.isStreaming),
+              isCompacting: Boolean(stateRes?.isCompacting),
+              availableModels: nextModels.length > 0 ? nextModels : existing.availableModels,
+              availableThinkingLevels: resolvedLevels,
+              stats: statsRes ?? null,
+              commands: cmdsRes?.commands ?? [],
+              loaded: true,
+            },
+          };
+        });
+      } catch (err: any) {
+        setRuntimes((prev) => ({
+          ...prev,
+          [threadId]: {
+            ...(prev[threadId] ?? createEmptyRuntimeData()),
+            loaded: true,
+          },
+        }));
+        showToast(`连接 CLI 引擎失败：${err?.message || String(err)}`);
+      } finally {
+        setHydratingThreadIds((prev) => ({ ...prev, [threadId]: false }));
+      }
+    },
+    [showToast, updateEngineModelsCache]
+  );
+
+  useEffect(() => {
+    if (isDraftNewChat || !activeThreadId || startingFirstPrompts.current.has(activeThreadId)) return;
+    const rt = runtimes[activeThreadId];
+    if (!rt || !rt.loaded) {
+      hydrateThread(activeThreadId);
+    }
+  }, [isDraftNewChat, activeThreadId, hydrateThread]);
+
+  useEffect(() => {
+    if (activeSection !== 'chat' || !activeThreadId || !activeRuntimeLoaded || activeRuntimeStreaming
+      || fetchedExtensionCommands.current.get(activeThreadId) === commandsExtensionVersion) return;
+    let current = true;
+    window.piDesktop?.rpcCommand(activeThreadId, { type: 'get_commands' }).then((result) => {
+      if (!current || !Array.isArray(result?.commands)) return;
+      fetchedExtensionCommands.current.set(activeThreadId, commandsExtensionVersion);
+      setRuntimes((previous) => {
+        const runtime = previous[activeThreadId];
+        return runtime ? { ...previous, [activeThreadId]: { ...runtime, commands: result.commands } } : previous;
+      });
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [activeSection, activeThreadId, activeRuntimeLoaded, activeRuntimeStreaming, commandsExtensionVersion]);
+
+  // Live-refresh models & provider display names immediately whenever ~/.pi/agent/*.json is saved
+  useEffect(() => {
+    const onConfigUpdated = async () => {
+      await refreshProviderDisplayNames();
+      let shouldHydrate = false;
+      const idleOtherThreadIds: string[] = [];
+      setRuntimes((prev) => {
+        for (const [tid, rt] of Object.entries(prev)) {
+          if (tid === activeThreadId) {
+            if (!rt.isStreaming) shouldHydrate = true;
+          } else if (!rt.isStreaming) {
+            idleOtherThreadIds.push(tid);
+          }
+        }
+        return prev;
+      });
+
+      // Stop other idle runtimes so they pick up updated models.json next time they open
+      await Promise.all(
+        idleOtherThreadIds.map((tid) =>
+          window.piDesktop?.stopThreadRuntime(tid).catch(() => {})
+        )
+      );
+
+      // Force-restart active thread runtime so Pi immediately reloads models.json & reasoning flags
+      if (activeThreadId && shouldHydrate) {
+        await hydrateThread(activeThreadId, true);
+      }
+
+      const latestModels = await window.piDesktop?.listAvailableModels().catch(() => null);
+      if (Array.isArray(latestModels)) {
+        const piThreadIds = new Set(
+          (store?.threads ?? []).filter((t) => !t.engine || t.engine === 'pi').map((t) => t.id)
+        );
+        setRuntimes((prev) => {
+          const next: Record<string, ThreadRuntimeData> = {};
+          for (const [tid, rt] of Object.entries(prev)) {
+            if (!piThreadIds.has(tid)) {
+              next[tid] = rt;
+              continue;
+            }
+            next[tid] = {
+              ...rt,
+              availableModels: latestModels,
+              loaded: idleOtherThreadIds.includes(tid) ? false : rt.loaded,
+            };
+          }
+          return next;
+        });
+      }
+    };
+    window.addEventListener('pi-config-updated', onConfigUpdated);
+    return () => window.removeEventListener('pi-config-updated', onConfigUpdated);
+  }, [activeThreadId, hydrateThread, refreshProviderDisplayNames]);
+
+  useEffect(() => {
+    void refreshGit();
+    return () => { gitRequestId.current++; };
+  }, [refreshGit]);
+
+  useEffect(() => {
+    if (!activeThreadId || isDraftNewChat) return;
+    void refreshTurnChanges(activeThreadId);
+  }, [activeThreadId, isDraftNewChat, refreshTurnChanges]);
+
+  // Subscribe to Pi RPC streaming events & status updates
+  useEffect(() => {
+    const offStatus = window.piDesktop?.onPiStatus(({ status }) => {
+      setStatuses((prev) => ({ ...prev, [status.threadId]: status }));
+      if (status.state === 'stopped' || status.state === 'error') {
+        setRuntimes((prev) => {
+          const current = prev[status.threadId];
+          return current?.pendingDialogs.length
+            ? { ...prev, [status.threadId]: { ...current, pendingDialogs: [] } }
+            : prev;
+        });
+      }
+    });
+
+    const offEvent = window.piDesktop?.onPiEvent(({ threadId, event }) => {
+      const receivedAt = Date.now();
+      if (event.type === 'agent_settled') {
+        void refreshGit();
+        window.piDesktop?.rpcCommand(threadId, { type: 'get_session_stats' })
+          .then((stats) => {
+            if (!stats) return;
+            setRuntimes((prev) => {
+              const current = prev[threadId] ?? createEmptyRuntimeData();
+              return { ...prev, [threadId]: { ...current, stats } };
+            });
+          })
+          .catch(() => {});
+      }
+      setRuntimes((prev) => {
+        const current = prev[threadId] ?? createEmptyRuntimeData();
+        const messages = [...current.messages];
+
+        const ensureActiveAssistant = (): UIMessage => {
+          const last = messages[messages.length - 1];
+          if (last && last.role === 'assistant' && last.isStreaming) {
+            const copy = { ...last, tools: [...(last.tools ?? [])] };
+            messages[messages.length - 1] = copy;
+            return copy;
+          }
+          const created: UIMessage = {
+            id: `stream_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            role: 'assistant',
+            text: '',
+            thinking: '',
+            tools: [],
+            timestamp: current.runStartedAt ?? Date.now(),
+            isStreaming: true,
+          };
+          messages.push(created);
+          return created;
+        };
+
+        switch (event.type) {
+          case 'agent_start': {
+            const existing = current.telemetry;
+            const pending = current.isStreaming && existing?.requestStartedAt != null && existing.completedAt == null;
+            const telemetry = pending ? existing : startTelemetry(receivedAt, existing);
+            return {
+              ...prev,
+              [threadId]: {
+                ...current,
+                isStreaming: true,
+                runStartedAt: telemetry.requestStartedAt,
+                telemetry,
+              },
+            };
+          }
+
+          case 'message_start': {
+            if (event.message?.role === 'assistant') {
+              const msg = ensureActiveAssistant();
+              msg.modelLabel = event.message.responseModel || event.message.model || msg.modelLabel;
+            } else if (event.message?.role === 'user') {
+              const text = extractTextFromContent(event.message.content);
+              const invokedSkill = event.message.sigmaInvokedSkill ?? nativeSkillInvocation(text)?.[1];
+              const index = messages.findLastIndex((message) => message.role === 'user');
+              if (invokedSkill && index >= 0) {
+                messages[index] = { ...messages[index], invokedSkill };
+              }
+            }
+            return { ...prev, [threadId]: { ...current, messages, isStreaming: true } };
+          }
+
+          case 'message_update': {
+            const sub = event.assistantMessageEvent;
+            if (!sub) return prev;
+            const msg = ensureActiveAssistant();
+            const appendThoughtStep = (delta: string) => {
+              if (!delta) return;
+              const prevSteps = msg.steps ?? [];
+              const lastStep = prevSteps[prevSteps.length - 1];
+              if (lastStep && lastStep.kind === 'thought') {
+                msg.steps = [
+                  ...prevSteps.slice(0, -1),
+                  { ...lastStep, text: (lastStep.text ?? '') + delta },
+                ];
+              } else {
+                msg.steps = [
+                  ...prevSteps,
+                  { kind: 'thought', id: `th_${Date.now()}_${prevSteps.length}`, text: delta },
+                ];
+              }
+            };
+
+            const appendToolStep = (toolId: string) => {
+              if (!toolId) return;
+              flushRunCommentary(msg);
+              const prevSteps = msg.steps ?? [];
+              if (!prevSteps.some((s) => s.kind === 'tool' && s.toolId === toolId)) {
+                msg.steps = [
+                  ...prevSteps,
+                  { kind: 'tool', id: `st_${toolId}`, toolId },
+                ];
+              }
+            };
+
+            let addedChars = 0;
+            if (sub.type === 'text_delta' && typeof sub.delta === 'string') {
+              msg.text += sub.delta;
+              addedChars = sub.delta.length;
+            } else if (sub.type === 'text_end' && typeof sub.content === 'string') {
+              // Keep streamed text if multi-block or replace cleanly
+              if (!msg.text) msg.text = sub.content;
+            } else if (sub.type === 'thinking_delta' && typeof sub.delta === 'string') {
+              msg.thinking = (msg.thinking ?? '') + sub.delta;
+              appendThoughtStep(sub.delta);
+              addedChars = sub.delta.length;
+            } else if (sub.type === 'toolcall_delta' && typeof sub.delta === 'string') {
+              addedChars = sub.delta.length;
+            } else if (sub.type === 'toolcall_start') {
+              const toolId = sub.id || `tool_${Date.now()}`;
+              const exists = msg.tools?.some((t) => t.id === toolId);
+              if (!exists) {
+                msg.tools = [
+                  ...(msg.tools ?? []),
+                  {
+                    id: toolId,
+                    name: sub.toolName || 'tool',
+                    args: {},
+                    status: 'running',
+                  },
+                ];
+              }
+              appendToolStep(toolId);
+            } else if (sub.type === 'toolcall_end' && sub.toolCall) {
+              const tc = sub.toolCall;
+              const idx = (msg.tools ?? []).findIndex((t) => t.id === tc.id);
+              const nextTool: ToolActivity = {
+                id: tc.id,
+                name: tc.name,
+                args: tc.arguments ?? {},
+                status: 'running',
+              };
+              if (idx >= 0) {
+                msg.tools![idx] = { ...msg.tools![idx], ...nextTool };
+              } else {
+                msg.tools = [...(msg.tools ?? []), nextTool];
+              }
+              if (
+                /^(update_steps|update_plan|todo_write|todowrite|write_todos)$/i.test(
+                  String(tc.name || '')
+                ) &&
+                tc.arguments
+              ) {
+                const parsedSteps = normalizePlanSteps(
+                  tc.arguments.steps ||
+                    tc.arguments.plan ||
+                    tc.arguments.todos ||
+                    tc.arguments.entries
+                );
+                if (parsedSteps.length > 0) msg.planSteps = parsedSteps;
+              }
+              appendToolStep(tc.id);
+            }
+
+            const previous = current.telemetry;
+            const nextTelemetry = addedChars > 0
+              ? recordStreamDelta(
+                previous?.requestStartedAt != null && previous.completedAt == null
+                  ? previous
+                  : startTelemetry(current.runStartedAt ?? receivedAt, previous),
+                receivedAt,
+                addedChars
+              )
+              : previous;
+
+            return { ...prev, [threadId]: { ...current, messages, telemetry: nextTelemetry } };
+          }
+
+          case 'plan_update': {
+            const parsedSteps = normalizePlanSteps(event.steps);
+            if (parsedSteps.length > 0) {
+              const msg = ensureActiveAssistant();
+              msg.planSteps = parsedSteps;
+              return { ...prev, [threadId]: { ...current, messages } };
+            }
+            return prev;
+          }
+
+          case 'tool_execution_start': {
+            const msg = ensureActiveAssistant();
+            // Extract checklist steps from update_steps / update_plan / TodoWrite tool calls too
+            if (
+              /^(update_steps|update_plan|todo_write|todowrite|write_todos)$/i.test(
+                String(event.toolName || '')
+              ) &&
+              event.args
+            ) {
+              const parsedSteps = normalizePlanSteps(
+                event.args.steps || event.args.plan || event.args.todos || event.args.entries
+              );
+              if (parsedSteps.length > 0) msg.planSteps = parsedSteps;
+            }
+            flushRunCommentary(msg);
+            const idx = (msg.tools ?? []).findIndex((t) => t.id === event.toolCallId);
+            const toolEntry: ToolActivity = {
+              id: event.toolCallId,
+              name: event.toolName,
+              args: event.args ?? {},
+              status: 'running',
+            };
+            if (idx >= 0) {
+              msg.tools![idx] = { ...msg.tools![idx], ...toolEntry };
+            } else {
+              msg.tools = [...(msg.tools ?? []), toolEntry];
+            }
+            const curSteps = msg.steps ?? [];
+            if (!curSteps.some((s) => s.kind === 'tool' && s.toolId === event.toolCallId)) {
+              msg.steps = [...curSteps, { kind: 'tool', id: `st_${event.toolCallId}`, toolId: event.toolCallId }];
+            }
+            const telemetry = current.telemetry && closeStreamWindow(current.telemetry);
+            return { ...prev, [threadId]: { ...current, messages, telemetry } };
+          }
+
+          case 'tool_execution_update': {
+            const msg = ensureActiveAssistant();
+            const idx = (msg.tools ?? []).findIndex((t) => t.id === event.toolCallId);
+            if (idx >= 0) {
+              const partialText = extractTextFromContent(event.partialResult?.content);
+              if (partialText) {
+                msg.tools![idx] = { ...msg.tools![idx], output: partialText };
+              }
+            }
+            return { ...prev, [threadId]: { ...current, messages } };
+          }
+
+          case 'tool_execution_end': {
+            const msg = ensureActiveAssistant();
+            const idx = (msg.tools ?? []).findIndex((t) => t.id === event.toolCallId);
+            const finalText = extractTextFromContent(event.result?.content);
+            if (Array.isArray(event.result?.content)) {
+              const returnedImgs = event.result.content
+                .filter((c: any) => c?.type === 'image' && typeof c.data === 'string' && c.data)
+                .map((c: any) => ({
+                  data: c.data,
+                  mimeType: c.mimeType || 'image/png',
+                }));
+              if (returnedImgs.length > 0) {
+                msg.images = [...(msg.images ?? []), ...returnedImgs];
+              }
+            }
+            if (idx >= 0) {
+              msg.tools![idx] = {
+                ...msg.tools![idx],
+                status: event.isError ? 'error' : 'done',
+                output: finalText || msg.tools![idx].output,
+                durationMs: event.durationMs,
+              };
+            }
+            return { ...prev, [threadId]: { ...current, messages } };
+          }
+
+          case 'message_end': {
+            let nextTelemetry = current.telemetry;
+            if (event.message?.role === 'assistant') {
+              const msg = ensureActiveAssistant();
+              const { content, provider } = event.message;
+              const lastToolIndex = lastToolBlockIndex(content);
+              if (provider === 'openai-codex' || provider === 'antigravity') {
+                // These adapters emit one cumulative text block when the turn settles.
+                const finalText = extractTextFromContent(content);
+                if (finalText) msg.text = removeRunCommentaryEcho(finalText, msg.steps);
+              } else if (lastToolIndex >= 0 && Array.isArray(content)) {
+                msg.text = extractTextFromContent(content.slice(lastToolIndex + 1));
+              } else {
+                const finalText = extractTextFromContent(content);
+                if (finalText) msg.text = finalText;
+              }
+              const finalThinking = extractThinkingFromContent(event.message.content);
+              if (finalThinking && !msg.thinking) msg.thinking = finalThinking;
+              if (typeof event.message.timestamp === 'number') {
+                msg.timestamp = event.message.timestamp;
+              }
+              msg.isError = event.message.stopReason === 'error';
+              msg.errorMessage = event.message.errorMessage;
+              msg.modelLabel = event.message.responseModel || event.message.model || msg.modelLabel;
+              if (nextTelemetry) nextTelemetry = closeStreamWindow(nextTelemetry);
+            }
+            return { ...prev, [threadId]: { ...current, messages, telemetry: nextTelemetry } };
+          }
+
+          case 'agent_settled': {
+            const now = receivedAt;
+            const last = messages[messages.length - 1];
+            if (last && last.role === 'assistant' && last.isStreaming) {
+              const startTs = current.runStartedAt ?? last.timestamp;
+              messages[messages.length - 1] = {
+                ...last,
+                isStreaming: false,
+                durationMs: Math.max(1000, now - startTs),
+              };
+            }
+
+            const settledTelemetry = settleTelemetry(now, current.telemetry);
+
+            return {
+              ...prev,
+              [threadId]: {
+                ...current,
+                messages,
+                pendingDialogs: [],
+                isStreaming: false,
+                runStartedAt: undefined,
+                telemetry: settledTelemetry,
+              },
+            };
+          }
+
+          case 'queue_update': {
+            return {
+              ...prev,
+              [threadId]: {
+                ...current,
+                queuedSteering: event.steering ?? [],
+                queuedFollowUp: event.followUp ?? [],
+              },
+            };
+          }
+
+          case 'thinking_level_changed': {
+            return {
+              ...prev,
+              [threadId]: {
+                ...current,
+                thinkingLevel: event.level ?? current.thinkingLevel,
+              },
+            };
+          }
+
+          case 'compaction_start': {
+            return { ...prev, [threadId]: { ...current, isCompacting: true } };
+          }
+
+          case 'compaction_end': {
+            if (event.result?.summary) {
+              messages.push({
+                id: `compact_${Date.now()}`,
+                role: 'compaction',
+                text: event.result.summary,
+                timestamp: Date.now(),
+              });
+            }
+            return {
+              ...prev,
+              [threadId]: { ...current, messages, isCompacting: false },
+            };
+          }
+
+          case 'extension_ui_request': {
+            if (
+              event.method === 'confirm' ||
+              event.method === 'select' ||
+              event.method === 'input' ||
+              event.method === 'editor' ||
+              event.method === 'question'
+            ) {
+              if (current.pendingDialogs.some((dialog) => dialog.id === event.id)) return prev;
+              return {
+                ...prev,
+                [threadId]: {
+                  ...current,
+                  pendingDialogs: [...current.pendingDialogs, {
+                    id: event.id,
+                    method: event.method,
+                    title: event.title,
+                    message: event.message,
+                    options: event.options,
+                    questions: event.questions,
+                    placeholder: event.placeholder,
+                    prefill: event.prefill,
+                    timeout: event.timeout,
+                  }],
+                },
+              };
+            }
+            if (event.method === 'notify' && event.message) {
+              showToast(event.message);
+            }
+            return prev;
+          }
+          case 'extension_ui_resolved': {
+            const pendingDialogs = current.pendingDialogs.filter((dialog) => dialog.id !== event.id);
+            return { ...prev, [threadId]: { ...current, pendingDialogs } };
+          }
+
+          default:
+            return prev;
+        }
+      });
+    });
+
+    const offMedia = window.piDesktop?.onMediaProgress((evt) => {
+      setRuntimes((prev) => {
+        const cur = prev[evt.threadId];
+        if (!cur) return prev;
+        const messages = [...cur.messages];
+        const lastIdx = messages.length - 1;
+        if (lastIdx >= 0 && messages[lastIdx].role === 'assistant' && messages[lastIdx].isStreaming) {
+          messages[lastIdx] = {
+            ...messages[lastIdx],
+            mediaProgress:
+              evt.status === 'running'
+                ? {
+                    kind: evt.kind,
+                    percent: evt.percent,
+                    message: evt.message,
+                    modelName: evt.modelName,
+                  }
+                : undefined,
+          };
+        }
+        return {
+          ...prev,
+          [evt.threadId]: {
+            ...cur,
+            messages,
+          },
+        };
+      });
+    });
+
+    const offTurnChanges = window.piDesktop?.onTurnChanges(({ threadId }) => {
+      void refreshTurnChanges(threadId);
+    });
+
+    return () => {
+      offStatus?.();
+      offEvent?.();
+      offMedia?.();
+      offTurnChanges?.();
+    };
+  }, [refreshGit, refreshTurnChanges, showToast]);
+
+  // Navigation helpers
+  const selectThread = useCallback(
+    (threadId: string, pushHistory = true) => {
+      creatingDraftRequest.current = null;
+      setActiveSection('chat');
+      setIsDraftNewChat(false);
+      setRightPanelExpanded(false);
+      setActiveThreadId(threadId);
+      if (pushHistory) {
+        setNavHistory((prev) => {
+          const sliced = prev.slice(0, navIndex + 1);
+          if (sliced[sliced.length - 1] === threadId) return sliced;
+          const next = [...sliced, threadId];
+          setNavIndex(next.length - 1);
+          return next;
+        });
+      }
+    },
+    [navIndex]
+  );
+
+  const handleGoBack = () => {
+    if (navIndex <= 0) return;
+    const nextIdx = navIndex - 1;
+    setNavIndex(nextIdx);
+    selectThread(navHistory[nextIdx], false);
+  };
+
+  const handleGoForward = () => {
+    if (navIndex >= navHistory.length - 1) return;
+    const nextIdx = navIndex + 1;
+    setNavIndex(nextIdx);
+    selectThread(navHistory[nextIdx], false);
+  };
+
+  // Project & Thread actions
+  const handleOpenCreateProjectModal = useCallback(() => {
+    setCreateProjectModalOpen(true);
+  }, []);
+
+  const handleCreateProject = useCallback(
+    async (folderPath: string, customName?: string, createSubfolder?: boolean) => {
+      const project = await window.piDesktop?.addProject(
+        folderPath,
+        customName,
+        createSubfolder
+      );
+      if (!project) return;
+      await refreshStore();
+      if (isDraftNewChat) {
+        setDraftProjectId(project.id);
+      } else {
+        const thread = await window.piDesktop?.createThread(project.id, '新对话');
+        await refreshStore();
+        if (thread) selectThread(thread.id);
+      }
+      showToast(`已创建项目：${project.name}`);
+    },
+    [isDraftNewChat, refreshStore, selectThread, showToast]
+  );
+
+  const handleDropFoldersToProjects = useCallback(
+    async (folderPaths: string[]) => {
+      const added: string[] = [];
+      let lastProjectId: string | null = null;
+      for (const fp of folderPaths) {
+        const proj = await window.piDesktop?.addProject(fp);
+        if (proj) {
+          added.push(proj.name);
+          lastProjectId = proj.id;
+        }
+      }
+      if (added.length === 0) return;
+      await refreshStore();
+      if (isDraftNewChat && lastProjectId) {
+        setDraftProjectId(lastProjectId);
+      }
+      showToast(
+        added.length === 1
+          ? `已通过拖放添加项目：${added[0]}`
+          : `已通过拖放添加 ${added.length} 个项目：${added.join('、')}`
+      );
+    },
+    [isDraftNewChat, refreshStore, showToast]
+  );
+
+  const handleStartNewChat = useCallback(
+    (projectId?: string) => {
+      creatingDraftRequest.current = null;
+      setActiveSection('chat');
+      setRightPanelExpanded(false);
+      setIsDraftNewChat(true);
+      setDraftProjectId(projectId ?? null);
+      setDraftNewChatText('');
+      setAttachmentsByThread((prev) => ({ ...prev, '': EMPTY_ATTACHMENTS }));
+      setDraftPermissionMode(store?.settings.defaultPermissionMode ?? 'full');
+      setDraftEngine(store?.settings.defaultEngine ?? 'pi');
+    },
+    [store?.settings.defaultPermissionMode, store?.settings.defaultEngine]
+  );
+
+  const handleCreateThread = useCallback(
+    async (projectId?: string) => {
+      if (!projectId) {
+        handleStartNewChat();
+        return;
+      }
+      handleStartNewChat(projectId);
+    },
+    [handleStartNewChat]
+  );
+
+  const startResizeLeft = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = sidebarWidth;
+      setResizingPane('left');
+      document.body.style.cursor = 'col-resize';
+
+      const onMove = (ev: MouseEvent) => {
+        const next = Math.min(480, Math.max(200, startW + (ev.clientX - startX)));
+        setSidebarWidth(next);
+      };
+      const onUp = (ev: MouseEvent) => {
+        const finalW = Math.min(480, Math.max(200, startW + (ev.clientX - startX)));
+        localStorage.setItem('pi-desk:sidebar-width', String(finalW));
+        setResizingPane(null);
+        document.body.style.cursor = '';
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
+    [sidebarWidth]
+  );
+
+  const startResizeRight = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = rightPanelWidth;
+      setResizingPane('right');
+      document.body.style.cursor = 'col-resize';
+
+      const onMove = (ev: MouseEvent) => {
+        const next = Math.min(620, Math.max(260, startW - (ev.clientX - startX)));
+        setRightPanelWidth(next);
+      };
+      const onUp = (ev: MouseEvent) => {
+        const finalW = Math.min(620, Math.max(260, startW - (ev.clientX - startX)));
+        localStorage.setItem('pi-desk:right-width', String(finalW));
+        setResizingPane(null);
+        document.body.style.cursor = '';
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
+    [rightPanelWidth]
+  );
+
+  const openSettingsAt = useCallback((tab: CodexSettingsTab = 'account') => {
+    setSettingsTab(tab);
+    setActiveSection('settings');
+    setSidebarOpen(true);
+  }, []);
+
+  const openPlugins = useCallback(() => {
+    setExtensionsTab('plugins');
+    setActiveSection('plugins');
+    setSidebarOpen(true);
+  }, []);
+
+  const refreshSkills = useCallback(async () => { await refreshStore(); }, [refreshStore]);
+
+  const handleTogglePinThread = useCallback(
+    async (threadId: string, pinned: boolean) => {
+      await window.piDesktop?.updateThread(threadId, { pinned });
+      await refreshStore();
+    },
+    [refreshStore]
+  );
+
+  const handleRenameThread = useCallback(
+    async (threadId: string, title: string) => {
+      const trimmed = title.trim();
+      if (!trimmed) return;
+      await window.piDesktop?.updateThread(threadId, { title: trimmed });
+      await refreshStore();
+    },
+    [refreshStore]
+  );
+
+  const handleForkThreadById = useCallback(
+    async (threadId: string) => {
+      try {
+        const created = await window.piDesktop?.branchThreadToNewChat(threadId);
+        if (!created) return;
+        await refreshStore();
+        selectThread(created.id);
+      } catch (err: any) {
+        showToast(`分叉失败：${err?.message || String(err)}`);
+      }
+    },
+    [refreshStore, selectThread, showToast]
+  );
+
+  const handleRemoveThreadById = useCallback(
+    async (threadId: string) => {
+      await window.piDesktop?.removeThread(threadId);
+      const next = await refreshStore();
+      if (activeThreadId === threadId) {
+        setActiveThreadId(next?.threads[0]?.id ?? null);
+      }
+    },
+    [activeThreadId, refreshStore]
+  );
+
+  // Global keyboard shortcuts (Ctrl+Shift+S etc.)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      const targetEl = e.target as HTMLElement | null;
+      const isEditable =
+        targetEl?.tagName === 'INPUT' ||
+        targetEl?.tagName === 'TEXTAREA' ||
+        Boolean(targetEl?.isContentEditable);
+
+      if (mod && e.altKey && !e.shiftKey && key === 'g') {
+        if (activeThreadId && !isDraftNewChat) {
+          e.preventDefault();
+          setActiveSection('chat');
+          setSidebarOpen(true);
+          setRenameRequest({ threadId: activeThreadId, nonce: Date.now() });
+        }
+      } else if (mod && e.altKey && !e.shiftKey && key === 'f') {
+        if (activeThreadId && !isDraftNewChat) {
+          e.preventDefault();
+          handleForkThreadById(activeThreadId);
+        }
+      } else if (mod && e.shiftKey && !e.altKey && key === 'a') {
+        if (!isEditable && activeThreadId && !isDraftNewChat) {
+          e.preventDefault();
+          handleRemoveThreadById(activeThreadId);
+        }
+      } else if (mod && e.shiftKey && key === 's') {
+        e.preventDefault();
+        setSidebarOpen((v) => !v);
+      } else if (mod && e.shiftKey && key === 'e') {
+        e.preventDefault();
+        setRightPanelOpen((v) => {
+          if (!v) setRightPanelTab('newtab');
+          else setRightPanelExpanded(false);
+          return !v;
+        });
+      } else if (mod && e.shiftKey && key === 'f') {
+        e.preventDefault();
+        setActiveSection('chat');
+        if (!rightPanelOpen) {
+          setRightPanelTab('newtab');
+          setRightPanelOpen(true);
+          setRightPanelExpanded(true);
+        } else {
+          setRightPanelExpanded((v) => !v);
+        }
+      } else if (mod && !e.shiftKey && !e.altKey && key === 'n') {
+        e.preventDefault();
+        handleStartNewChat();
+      } else if (mod && !e.shiftKey && !e.altKey && key === 'o') {
+        e.preventDefault();
+        handleOpenCreateProjectModal();
+      } else if (mod && e.key === ',') {
+        e.preventDefault();
+        openSettingsAt('account');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeThreadId,
+    isDraftNewChat,
+    handleForkThreadById,
+    handleRemoveThreadById,
+    handleStartNewChat,
+    handleOpenCreateProjectModal,
+    openSettingsAt,
+    rightPanelOpen,
+  ]);
+
+  const modelSupportsNativeMedia = (
+    model: PiModel | null | undefined,
+    kind: MediaModelKind
+  ): boolean => {
+    if (!model) return false;
+    const raw = model as any;
+    const outputs: string[] = Array.isArray(raw.output)
+      ? raw.output
+      : Array.isArray(raw.modalities)
+        ? raw.modalities
+        : [];
+    if (outputs.some((o) => String(o).toLowerCase() === kind)) return true;
+
+    const hay = `${model.provider || ''} ${model.id || ''} ${model.name || ''}`.toLowerCase();
+    if (kind === 'image') {
+      return /(?:^|[^a-z])(?:gpt-image|gemini-(?:2\.0-flash-exp|2\.5-flash-image|3[^\s]*image)|nano-banana|imagen|dall-?e|flux|seedream|cogview|wanx|qwen-image|minimax-h3-image)(?:[^a-z]|$)/i.test(
+        hay
+      );
+    }
+    return /(?:^|[^a-z])(?:veo|sora|kling|hailuo|seedance|vidu|cogvideo|runway|video-generation|t2v|i2v)(?:[^a-z]|$)/i.test(
+      hay
+    );
+  };
+
+  const parseMediaDirective = (
+    rawText: string,
+    override?: MediaSendOverride
+  ): {
+    kind: MediaModelKind;
+    prompt: string;
+    modelConfigId?: string;
+    aspectRatio?: string;
+    duration?: number;
+  } | null => {
+    const match = rawText.match(/(?:^|\s)@(image|video)(?::([^\s]+))?(?=\s|$)/i);
+    if (override || match) {
+      const kind = override?.kind ?? (match![1].toLowerCase() as MediaModelKind);
+      const tokenSlug = match?.[2]?.trim() || '';
+      const prompt = match
+        ? `${rawText.slice(0, match.index ?? 0)} ${rawText.slice((match.index ?? 0) + match[0].length)}`
+            .replace(/\s+/g, ' ')
+            .trim()
+        : rawText.trim();
+      const list = (store?.settings.mediaModels ?? []).filter((m) => m.kind === kind);
+      const slugMatch = tokenSlug
+        ? list.find((m) => {
+            const t = tokenSlug.toLowerCase();
+            return (
+              m.id.toLowerCase() === t ||
+              m.modelId.toLowerCase() === t ||
+              m.name.toLowerCase().replace(/\s+/g, '-') === t ||
+              m.name.toLowerCase() === t
+            );
+          })
+        : undefined;
+      const modelConfigId = override?.modelConfigId || slugMatch?.id;
+      return {
+        kind,
+        prompt,
+        modelConfigId,
+        aspectRatio: override?.aspectRatio,
+        duration: override?.duration,
+      };
+    }
+
+    // Natural-language fallback when user didn't type @image / @video:
+    // 1. Only auto-route for Pi CLI (`pi-rpc`). External CLIs (Codex, Antigravity, Claude, etc.)
+    //    handle image/video generation through their own native CLI capabilities.
+    // 2. Models with a known media output capability can handle direct requests natively.
+    if (store?.settings.autoDetectMediaIntent === false) return null;
+    if (/(问答|先问我|先.{0,8}(?:提问|问几个问题)|ask me (?:first|questions)|ask .* before (?:making|generating|creating))/i.test(rawText)) {
+      return null;
+    }
+    const effectiveEngine =
+      isDraftNewChat || !activeThread ? draftEngine : (activeThread.engine ?? 'pi');
+    const engineCfg = store?.settings.cliProviders?.find((p) => p.id === effectiveEngine);
+    const isPiEngine = engineCfg
+      ? engineCfg.protocol === 'pi-rpc'
+      : effectiveEngine === 'pi';
+    if (!isPiEngine) return null;
+
+    const activeChatModel =
+      isDraftNewChat || !activeThreadId
+        ? engineModelsCache[effectiveEngine]?.defaultModel ?? null
+        : runtimes[activeThreadId]?.currentModel ?? null;
+
+    const trimmed = rawText.trim();
+    if (!trimmed || trimmed.startsWith('/') || trimmed.length > 400) return null;
+    // Never hijack coding, debugging, explanation, or inspection prompts
+    if (
+      /(代码|函数|脚本|组件|报错|bug|接口|api|文档|原理|怎么|为什么|解释|分析|识别|提取|ocr|转文字|写一个.*程序|实现.*功能)/i.test(
+        trimmed
+      )
+    ) {
+      return null;
+    }
+
+    const mediaModels = store?.settings.mediaModels ?? [];
+    const hasVideoModel = mediaModels.some((m) => m.kind === 'video');
+    const hasImageModel = mediaModels.some((m) => m.kind === 'image');
+
+    if (
+      hasVideoModel &&
+      !modelSupportsNativeMedia(activeChatModel, 'video') &&
+      /^(?:请|帮我|给我|麻烦|能不能|可以)?(?:生成|制作|做|拍|创作|把这[张幅]图(?:改|变|做|转)成)(?:一[段个条部])?[\s\S]{0,60}视频/i.test(
+        trimmed
+      )
+    ) {
+      return {
+        kind: 'video',
+        prompt: trimmed,
+        modelConfigId: store?.settings.defaultVideoModelId,
+      };
+    }
+
+    if (
+      hasImageModel &&
+      !modelSupportsNativeMedia(activeChatModel, 'image') &&
+      (/^(?:请|帮我|给我|麻烦|能不能|可以)?(?:画|绘制|生图|画图|出图|生成|做|制作|创作)(?:一[张幅个套])?(?:[^\n]{0,40})(?:图|图片|照片|海报|插画|壁纸|头像|logo|贺报|封面|配图|漫画|素描|油画)/i.test(
+        trimmed
+      ) ||
+        /^(?:请|帮我|给我|麻烦)?(?:画一[张幅只个条座]|生图[:：\s]|画图[:：\s])/i.test(trimmed) ||
+        /^(?:请|帮我|给我|麻烦)?(?:把|将)这[张幅]图(?:改|变|换|转|修|P|p)/i.test(trimmed))
+    ) {
+      return {
+        kind: 'image',
+        prompt: trimmed,
+        modelConfigId: store?.settings.defaultImageModelId,
+      };
+    }
+
+    return null;
+  };
+
+  const executeMediaGenerationInThread = async (
+    threadId: string,
+    rawUserText: string,
+    attachments: AttachmentItem[],
+    directive: {
+      kind: MediaModelKind;
+      prompt: string;
+      modelConfigId?: string;
+      aspectRatio?: string;
+      duration?: number;
+    }
+  ) => {
+    const refImages = attachments
+      .filter((a) => a.kind === 'image' && a.base64)
+      .map((a) => ({ data: a.base64!, mimeType: a.mimeType || 'image/png' }));
+
+    const list = (store?.settings.mediaModels ?? []).filter((m) => m.kind === directive.kind);
+    const defaultId =
+      directive.kind === 'image'
+        ? store?.settings.defaultImageModelId
+        : store?.settings.defaultVideoModelId;
+    const chosenModel =
+      (directive.modelConfigId ? list.find((m) => m.id === directive.modelConfigId) : undefined) ||
+      (defaultId ? list.find((m) => m.id === defaultId) : undefined) ||
+      list[0];
+
+    const now = Date.now();
+    const userMsg: UIMessage = {
+      id: `user_${now}`,
+      role: 'user',
+      text: rawUserText,
+      images: refImages.map((img) => ({ data: img.data, mimeType: img.mimeType })),
+      timestamp: now,
+    };
+    const asstId = `media_${now + 1}`;
+    const toolId = `media_tool_${now + 1}`;
+    const toolName = directive.kind === 'image' ? 'generate_image' : 'generate_video';
+    const placeholderMsg: UIMessage = {
+      id: asstId,
+      role: 'assistant',
+      text: '',
+      timestamp: now + 1,
+      isStreaming: true,
+      modelLabel: chosenModel?.name,
+      mediaProgress: {
+        kind: directive.kind,
+        percent: 8,
+        modelName: chosenModel?.name,
+        message:
+          directive.kind === 'image'
+            ? `正在调用 ${chosenModel?.name || '生图模型'} 生成图片…`
+            : `正在调用 ${chosenModel?.name || '生视频模型'} 生成视频…`,
+      },
+      tools: [
+        {
+          id: toolId,
+          name: toolName,
+          args: { model: chosenModel?.modelId, prompt: directive.prompt },
+          status: 'running',
+        },
+      ],
+    };
+
+    setRuntimes((prev) => {
+      const cur = prev[threadId] ?? createEmptyRuntimeData();
+      return {
+        ...prev,
+        [threadId]: {
+          ...cur,
+          messages: [...cur.messages, userMsg, placeholderMsg],
+          isStreaming: true,
+          runStartedAt: now,
+          telemetry: startTelemetry(now, cur.telemetry),
+        },
+      };
+    });
+
+    try {
+      const res = await window.piDesktop?.generateMedia({
+        threadId,
+        kind: directive.kind,
+        modelConfigId: directive.modelConfigId,
+        prompt: directive.prompt,
+        rawUserText,
+        aspectRatio: directive.aspectRatio,
+        duration: directive.duration,
+        referenceImages: refImages,
+      });
+
+      setRuntimes((prev) => {
+        const cur = prev[threadId] ?? createEmptyRuntimeData();
+        const messages = cur.messages.map((m) => {
+          if (m.id !== asstId) return m;
+          if (res?.ok) {
+            const outImages = res.assets
+              .filter((a) => a.kind === 'image' && a.base64)
+              .map((a) => ({
+                data: a.base64!,
+                mimeType: a.mimeType,
+                filePath: a.filePath,
+                name: a.fileName,
+              }));
+            const outVideos = res.assets
+              .filter((a) => a.kind === 'video')
+              .map((a) => ({
+                filePath: a.filePath,
+                fileName: a.fileName,
+                mimeType: a.mimeType,
+              }));
+            return {
+              ...m,
+              text: res.text,
+              images: outImages.length > 0 ? outImages : undefined,
+              videos: outVideos.length > 0 ? outVideos : undefined,
+              isStreaming: false,
+              mediaProgress: undefined,
+              durationMs: res.latencyMs,
+              modelLabel: res.modelName,
+              tools: [
+                {
+                  id: toolId,
+                  name: toolName,
+                  args: { model: res.modelId, prompt: directive.prompt },
+                  status: 'done' as const,
+                  output: res.assets.map((a) => a.filePath).join('\n'),
+                  durationMs: res.latencyMs,
+                },
+              ],
+            };
+          }
+          return {
+            ...m,
+            text: '',
+            isStreaming: false,
+            isError: true,
+            errorMessage: res?.error || '生成失败',
+            mediaProgress: undefined,
+            durationMs: res?.latencyMs,
+            tools: [
+              {
+                id: toolId,
+                name: toolName,
+                args: { model: chosenModel?.modelId, prompt: directive.prompt },
+                status: 'error' as const,
+                output: res?.error || '生成失败',
+              },
+            ],
+          };
+        });
+        return {
+          ...prev,
+          [threadId]: {
+            ...cur,
+            messages,
+            isStreaming: false,
+            runStartedAt: undefined,
+            telemetry: settleTelemetry(Date.now(), cur.telemetry),
+          },
+        };
+      });
+
+      if (!res?.ok && res?.error) {
+        showToast(`生成失败：${res.error}`);
+      }
+    } catch (err: any) {
+      const errMsg = err?.message || String(err);
+      showToast(`生成失败：${errMsg}`);
+      setRuntimes((prev) => {
+        const cur = prev[threadId] ?? createEmptyRuntimeData();
+        const messages = cur.messages.map((m) =>
+          m.id === asstId
+            ? {
+                ...m,
+                isStreaming: false,
+                isError: true,
+                errorMessage: errMsg,
+                mediaProgress: undefined,
+              }
+            : m
+        );
+        return {
+          ...prev,
+          [threadId]: {
+            ...cur,
+            messages,
+            isStreaming: false,
+            runStartedAt: undefined,
+            telemetry: settleTelemetry(Date.now(), cur.telemetry),
+          },
+        };
+      });
+    }
+  };
+
+  const sendThreadPrompt = async (
+    threadId: string,
+    fullMessage: string,
+    images: Array<{ type: string; data: string; mimeType: string }>,
+    streamingBehavior?: 'steer' | 'followUp',
+    startFresh?: { engine: AgentEngine; pending: { cancelled: boolean } },
+  ) => {
+    // Optimistically append user message
+    const userMsg: UIMessage = {
+      id: `user_${Date.now()}`,
+      role: 'user',
+      text: fullMessage,
+      images: images.map((img) => ({ data: img.data, mimeType: img.mimeType })),
+      timestamp: Date.now(),
+    };
+
+    setRuntimes((prev) => {
+      const cur = prev[threadId] ?? createEmptyRuntimeData();
+      return {
+        ...prev,
+        [threadId]: {
+          ...cur,
+          messages: [...cur.messages, userMsg],
+          isStreaming: true,
+          runStartedAt: cur.isStreaming ? cur.runStartedAt ?? userMsg.timestamp : userMsg.timestamp,
+          telemetry: cur.isStreaming ? cur.telemetry : startTelemetry(userMsg.timestamp, cur.telemetry),
+        },
+      };
+    });
+
+    try {
+      if (startFresh) {
+        await hydrateThread(threadId, false, startFresh.engine, true);
+        if (startFresh.pending.cancelled) return;
+        startingFirstPrompts.current.delete(threadId);
+      }
+      const cmd: Record<string, any> = {
+        type: 'prompt',
+        message: fullMessage,
+      };
+      if (images.length > 0) cmd.images = images;
+      if (streamingBehavior) cmd.streamingBehavior = streamingBehavior;
+      await window.piDesktop?.rpcCommand(threadId, cmd, 30_000);
+    } catch (err: any) {
+      showToast(`发送失败：${err?.message || String(err)}`);
+      setRuntimes((prev) => {
+        const cur = prev[threadId] ?? createEmptyRuntimeData();
+        return {
+          ...prev,
+          [threadId]: {
+            ...cur,
+            isStreaming: false,
+            runStartedAt: undefined,
+            telemetry: settleTelemetry(Date.now(), cur.telemetry),
+            messages: [
+              ...cur.messages,
+              {
+                id: `err_${Date.now()}`,
+                role: 'assistant',
+                text: '',
+                isError: true,
+                errorMessage: err?.message || String(err),
+                timestamp: Date.now(),
+              },
+            ],
+          },
+        };
+      });
+    }
+  };
+
+  const handleSend = (
+    text: string,
+    attachments: AttachmentItem[],
+    streamingBehavior?: 'steer' | 'followUp',
+    mediaOverride?: MediaSendOverride
+  ): boolean | Promise<void> => {
+    if (!isDraftNewChat && activeThreadId && startingFirstPrompts.current.has(activeThreadId)) return false;
+    const mediaDirective = parseMediaDirective(text, mediaOverride);
+    if (isDraftNewChat || !activeThreadId || !activeThread) {
+      if (creatingDraftRequest.current) return false;
+      const targetProjId =
+        draftProjectId ?? (store?.projects.length === 1 ? store.projects[0].id : null);
+      if (!targetProjId) {
+        if ((store?.projects.length ?? 0) === 0) {
+          setCreateProjectModalOpen(true);
+          showToast('请先创建一个本地项目文件夹');
+        } else {
+          setProjectPickerOpenSignal((n) => n + 1);
+          showToast('请先在上方「选择项目」中选择工作目录');
+        }
+        return false;
+      }
+
+      const request = Symbol();
+      creatingDraftRequest.current = request;
+      return (async () => {
+        const autoTitle = text.trim().replace(/\s+/g, ' ').slice(0, 34) || '新对话';
+        let created: ThreadItem;
+        try {
+          const thread = await window.piDesktop?.createThread(targetProjId, autoTitle, draftPermissionMode, draftEngine);
+          if (!thread) throw new Error('无法创建会话');
+          created = thread;
+        } catch (err: any) {
+          if (creatingDraftRequest.current === request) {
+            creatingDraftRequest.current = null;
+            setDraftNewChatText((current) => current || text);
+            setAttachmentsByThread((prev) => prev['']?.length ? prev : { ...prev, '': attachments });
+          }
+          showToast(`发送失败：${err?.message || String(err)}`);
+          return;
+        }
+
+        if (draftBrowserTarget) {
+          await window.piDesktop?.selectBrowserTarget(created.id, draftBrowserTarget.id, draftBrowserTarget.url)
+            .catch(() => showToast('浏览器标签页已切换或断开，请在聊天中重新选择。'));
+          setDraftBrowserTarget((current) => current === draftBrowserTarget ? null : current);
+        }
+
+        // Publish the new thread and its first message in the same render, before starting the CLI.
+        setStore((prev) => prev && !prev.threads.some((thread) => thread.id === created.id)
+          ? {
+              ...prev,
+              threads: [created, ...prev.threads],
+              projects: prev.projects.map((project) => project.id === created.projectId
+                ? { ...project, updatedAt: Math.max(project.updatedAt, created.updatedAt) }
+                : project),
+            }
+          : prev);
+        const openCreatedThread = () => {
+          if (creatingDraftRequest.current === request) selectThread(created.id);
+        };
+
+        if (mediaDirective) {
+          const generation = executeMediaGenerationInThread(created.id, text.trim(), attachments, mediaDirective);
+          openCreatedThread();
+          await generation;
+          return;
+        }
+
+        const fileRefs = attachments
+          .filter((a) => a.kind === 'file' && a.path)
+          .map((a) => `@${a.path}`)
+          .join(' ');
+        const fullMessage = [fileRefs, text].filter(Boolean).join('\n').trim();
+        const images = attachments
+          .filter((a) => a.kind === 'image' && a.base64)
+          .map((a) => ({ type: 'image', data: a.base64!, mimeType: a.mimeType || 'image/png' }));
+
+        const userMsg: UIMessage = {
+          id: `user_${Date.now()}`,
+          role: 'user',
+          text: fullMessage,
+          images: images.map((img) => ({ data: img.data, mimeType: img.mimeType })),
+          timestamp: Date.now(),
+        };
+        setRuntimes((prev) => {
+          const cur = prev[created.id] ?? createEmptyRuntimeData();
+          return {
+            ...prev,
+            [created.id]: {
+              ...cur,
+              messages: [...cur.messages, userMsg],
+              isStreaming: true,
+              runStartedAt: userMsg.timestamp,
+              telemetry: startTelemetry(userMsg.timestamp, cur.telemetry),
+            },
+          };
+        });
+
+        const pendingPrompt = { cancelled: false };
+        startingFirstPrompts.current.set(created.id, pendingPrompt);
+        openCreatedThread();
+        try {
+          await hydrateThread(created.id, false, created.engine ?? 'pi', true);
+          if (pendingPrompt.cancelled) return;
+          await window.piDesktop
+            ?.rpcCommand(created.id, { type: 'set_session_name', name: autoTitle })
+            .catch(() => {});
+          if (pendingPrompt.cancelled) return;
+          const cmd: Record<string, any> = { type: 'prompt', message: fullMessage };
+          if (images.length > 0) cmd.images = images;
+          startingFirstPrompts.current.delete(created.id);
+          await window.piDesktop?.rpcCommand(created.id, cmd, 30_000);
+        } catch (err: any) {
+          showToast(`发送失败：${err?.message || String(err)}`);
+          setRuntimes((prev) => {
+            const cur = prev[created.id] ?? createEmptyRuntimeData();
+            return {
+              ...prev,
+              [created.id]: {
+                ...cur,
+                isStreaming: false,
+                runStartedAt: undefined,
+                telemetry: settleTelemetry(Date.now(), cur.telemetry),
+                messages: [
+                  ...cur.messages,
+                  {
+                    id: `err_${Date.now()}`,
+                    role: 'assistant',
+                    text: '',
+                    isError: true,
+                    errorMessage: err?.message || String(err),
+                    timestamp: Date.now(),
+                  },
+                ],
+              },
+            };
+          });
+        } finally {
+          startingFirstPrompts.current.delete(created.id);
+        }
+      })();
+    }
+
+    return (async () => {
+      const fileRefs = attachments
+        .filter((a) => a.kind === 'file' && a.path)
+        .map((a) => `@${a.path}`)
+        .join(' ');
+      const fullMessage = [fileRefs, text].filter(Boolean).join('\n').trim();
+      const images = attachments
+        .filter((a) => a.kind === 'image' && a.base64)
+        .map((a) => ({ type: 'image', data: a.base64!, mimeType: a.mimeType || 'image/png' }));
+
+      // Auto-title thread from first message
+      if (activeThread.title === '新对话' && text.trim()) {
+        const autoTitle = text.trim().replace(/\s+/g, ' ').slice(0, 34);
+        await window.piDesktop?.updateThread(activeThread.id, { title: autoTitle });
+        await window.piDesktop
+          ?.rpcCommand(activeThread.id, { type: 'set_session_name', name: autoTitle })
+          .catch(() => {});
+        refreshStore();
+      }
+
+      if (mediaDirective) {
+        await executeMediaGenerationInThread(activeThreadId, fullMessage, attachments, mediaDirective);
+        return;
+      }
+
+      await sendThreadPrompt(activeThreadId, fullMessage, images, streamingBehavior);
+    })();
+  };
+
+  const handleOpenCodeReview = async (instructions: string) => {
+    if (!reviewProject || !window.piDesktop) {
+      showToast('请先选择要审查的 Git 项目');
+      return;
+    }
+    if (!reviewProject.gitEnabled) {
+      showToast('请先右键点击项目，选择「启用 Git」');
+      return;
+    }
+    if (reviewSourceThread?.codeReview) {
+      showToast('请从项目的普通聊天发起新的审查');
+      return;
+    }
+    const requestId = ++codeReviewRequest.current;
+    const sourceThreadId = reviewSourceThread?.id;
+    const records = sourceThreadId ? turnChangesByThread[sourceThreadId] ?? [] : [];
+    const selectedRecord = reviewSelection?.threadId === sourceThreadId ? reviewSelection?.recordId : undefined;
+    const recordId = records.find((record) => record.id === selectedRecord)?.id ?? records.at(-1)?.id;
+    try {
+      const refs = await window.piDesktop.getCodeReviewRefs(reviewProject.id);
+      if (requestId !== codeReviewRequest.current || reviewContextRef.current !== reviewContext) return;
+      setCodeReviewFlow({
+        projectId: reviewProject.id,
+        projectPath: reviewProject.path,
+        sourceThreadId,
+        engine: reviewSourceThread?.engine ?? (sourceThreadId ? 'pi' : draftEngine),
+        instructions,
+        recordId,
+        refs,
+        phase: 'scope',
+        request: reviewQuestion('选择要审查的范围', [
+          { label: reviewScopeLabels.worktree, description: '包括暂存、未暂存和未跟踪文件' },
+          ...(refs.hasHead ? [
+            { label: reviewScopeLabels.base, description: '审查当前分支相对于共同祖先的变更' },
+            { label: reviewScopeLabels.commit, description: '审查一个 Git 提交引入的变更' },
+          ] : []),
+          ...(recordId ? [{ label: reviewScopeLabels.turn, description: selectedRecord === recordId ? '使用「查看变更」中选定的快照' : '使用当前会话最近一轮的变更快照' }] : []),
+        ]),
+      });
+    } catch (err) {
+      if (requestId === codeReviewRequest.current && reviewContextRef.current === reviewContext) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  const handleToggleProjectGit = async (projectId: string, enabled: boolean) => {
+    if (!window.piDesktop || pendingGitProjects.has(projectId)) return;
+    setPendingGitProjects((previous) => new Set(previous).add(projectId));
+    try {
+      const updated = await window.piDesktop.setProjectGitEnabled(projectId, enabled);
+      if (!updated || Boolean(updated.gitEnabled) !== enabled) return;
+      setStore((previous) => previous && ({
+        ...previous,
+        projects: previous.projects.map((project) => project.id === projectId && project.path === updated.path
+          ? { ...project, gitEnabled: updated.gitEnabled, updatedAt: updated.updatedAt }
+          : project),
+      }));
+      if (!enabled) {
+        setCodeReviewFlow((previous) => previous?.projectId === projectId ? null : previous);
+        if (reviewProject?.id === projectId) codeReviewRequest.current += 1;
+      }
+      showToast(`${updated.name} ${enabled ? '已启用 Git' : '已停用 Git'}`);
+    } catch (err) {
+      showToast(`Git 设置失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPendingGitProjects((previous) => {
+        const next = new Set(previous);
+        next.delete(projectId);
+        return next;
+      });
+    }
+  };
+
+  const handleStartCodeReview = async (flow: CodeReviewFlow, target: CodeReviewTarget) => {
+    if (!window.piDesktop) return;
+    const context = JSON.stringify([flow.projectId, flow.projectPath, flow.sourceThreadId]);
+    try {
+      const { thread, prompt } = await window.piDesktop.prepareCodeReview(flow.projectId, flow.sourceThreadId, flow.engine, target, flow.instructions);
+      const pending = { cancelled: false };
+      startingFirstPrompts.current.set(thread.id, pending);
+      try {
+        setStore((previous) => previous && !previous.threads.some((item) => item.id === thread.id)
+          ? { ...previous, threads: [thread, ...previous.threads] }
+          : previous);
+        if (reviewContextRef.current === context) selectThread(thread.id);
+        await sendThreadPrompt(thread.id, prompt, [], undefined, { engine: thread.engine ?? 'pi', pending });
+      } finally {
+        startingFirstPrompts.current.delete(thread.id);
+      }
+    } catch (err) {
+      showToast(`无法开始 AI 审查：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleAbort = async () => {
+    if (!activeThreadId) return;
+    const pendingPrompt = startingFirstPrompts.current.get(activeThreadId);
+    if (pendingPrompt) {
+      pendingPrompt.cancelled = true;
+      setRuntimes((prev) => {
+        const current = prev[activeThreadId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [activeThreadId]: {
+            ...current,
+            isStreaming: false,
+            runStartedAt: undefined,
+            telemetry: settleTelemetry(Date.now(), current.telemetry),
+          },
+        };
+      });
+      showToast('已取消发送');
+      return;
+    }
+    await window.piDesktop?.cancelMediaGeneration(activeThreadId).catch(() => {});
+    await window.piDesktop?.rpcCommand(activeThreadId, { type: 'clear_queue' }).catch(() => {});
+    await window.piDesktop?.rpcCommand(activeThreadId, { type: 'abort' }).catch(() => {});
+    showToast('已请求中止当前运行');
+  };
+
+  const handleClearQueue = async () => {
+    if (!activeThreadId) return;
+    await window.piDesktop?.rpcCommand(activeThreadId, { type: 'clear_queue' }).catch(() => {});
+    showToast('已清空待执行队列');
+  };
+
+  const handleSelectModel = async (provider: string, modelId: string) => {
+    if (!activeThreadId) return;
+    try {
+      const model = await window.piDesktop?.rpcCommand(activeThreadId, {
+        type: 'set_model',
+        provider,
+        modelId,
+      });
+      const [stateRes, levelsRes] = await Promise.all([
+        window.piDesktop?.rpcCommand(activeThreadId, { type: 'get_state' }).catch(() => null),
+        window.piDesktop
+          ?.rpcCommand(activeThreadId, { type: 'get_available_thinking_levels' })
+          .catch(() => null),
+      ]);
+      setRuntimes((prev) => {
+        const cur = prev[activeThreadId] ?? createEmptyRuntimeData();
+        const nextModel = stateRes?.model ?? model ?? cur.currentModel;
+        const matchedMeta = nextModel
+          ? cur.availableModels.find(
+              (m) => m.provider === nextModel.provider && m.id === nextModel.id
+            )
+          : null;
+        const supportsReasoning = Boolean(nextModel?.reasoning || matchedMeta?.reasoning);
+        const rawLevels: string[] | undefined = Array.isArray(levelsRes?.levels)
+          ? levelsRes.levels
+          : undefined;
+        const resolvedLevels =
+          rawLevels && rawLevels.length > 1
+            ? rawLevels
+            : supportsReasoning
+              ? ['off', 'minimal', 'low', 'medium', 'high']
+              : rawLevels ?? ['off'];
+        return {
+          ...prev,
+          [activeThreadId]: {
+            ...cur,
+            currentModel: nextModel,
+            thinkingLevel: stateRes?.thinkingLevel ?? cur.thinkingLevel,
+            availableThinkingLevels: resolvedLevels,
+          },
+        };
+      });
+      showToast(`已切换模型：${model?.name || modelId}`);
+    } catch (err: any) {
+      showToast(`切换模型失败：${err?.message || String(err)}`);
+    }
+  };
+
+  const handleSelectThinking = async (level: string) => {
+    if (!activeThreadId) return;
+    try {
+      await window.piDesktop?.rpcCommand(activeThreadId, {
+        type: 'set_thinking_level',
+        level,
+      });
+      const stateRes = await window.piDesktop
+        ?.rpcCommand(activeThreadId, { type: 'get_state' })
+        .catch(() => null);
+      setRuntimes((prev) => {
+        const cur = prev[activeThreadId] ?? createEmptyRuntimeData();
+        return {
+          ...prev,
+          [activeThreadId]: {
+            ...cur,
+            thinkingLevel: stateRes?.thinkingLevel ?? level,
+          },
+        };
+      });
+    } catch (err: any) {
+      showToast(`切换思考强度失败：${err?.message || String(err)}`);
+    }
+  };
+
+  const handleCompact = async () => {
+    if (!activeThreadId) return;
+    showToast('正在压缩对话上下文…');
+    try {
+      await window.piDesktop?.rpcCommand(activeThreadId, { type: 'compact' }, 120_000);
+      await hydrateThread(activeThreadId);
+      showToast('上下文压缩完成');
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      if (/nothing to compact|session too small/i.test(msg)) {
+        // Reload runtime to strip oversized image blobs in historical turns if present
+        await window.piDesktop?.stopThreadRuntime(activeThreadId).catch(() => {});
+        await hydrateThread(activeThreadId, true);
+        showToast(
+          '当前对话轮数较少（通常是单轮大图/多图占满视觉 Token），已自动清理冗余图片缓存；如需继续轻装对话可开启「新聊天」。'
+        );
+      } else {
+        showToast(`压缩失败：${msg}`);
+      }
+    }
+  };
+
+  const handleFork = async (entryId: string) => {
+    if (!activeThreadId) return;
+    try {
+      const res = await window.piDesktop?.rpcCommand(activeThreadId, {
+        type: 'fork',
+        entryId,
+      });
+      if (res?.cancelled) return;
+      await hydrateThread(activeThreadId);
+      if (res?.text) {
+        setDraftByThread((prev) => ({ ...prev, [activeThreadId]: res.text }));
+      }
+      showToast('已从所选节点分叉，原提问已填入输入框');
+    } catch (err: any) {
+      showToast(`分叉失败：${err?.message || String(err)}`);
+    }
+  };
+
+  const handleBranchToNewChat = async (messageTimestamp: number) => {
+    if (!activeThreadId) return;
+    try {
+      const created = await window.piDesktop?.branchThreadToNewChat(
+        activeThreadId,
+        messageTimestamp
+      );
+      if (!created) return;
+      await refreshStore();
+      selectThread(created.id);
+      showToast('已从此处分支到新聊天');
+    } catch (err: any) {
+      showToast(`分支失败：${err?.message || String(err)}`);
+    }
+  };
+
+  const handleEditUserMessage = async (
+    messageIndex: number,
+    userMessageIndex: number,
+    nextText: string
+  ) => {
+    if (!activeThreadId) return;
+    const threadId = activeThreadId;
+    const curRuntime = runtimes[threadId];
+    if (!curRuntime) return;
+    const origMsg = curRuntime.messages[messageIndex];
+    if (!origMsg || origMsg.role !== 'user') return;
+
+    const trimmed = nextText.trim();
+    const preservedImages = origMsg.images ?? [];
+    if (!trimmed && preservedImages.length === 0) return;
+
+    try {
+      if (curRuntime.isStreaming) {
+        await window.piDesktop?.rpcCommand(threadId, { type: 'abort' }).catch(() => {});
+      }
+
+      // Resolve the Pi session fork point right before this user message
+      const forkRes = await window.piDesktop
+        ?.rpcCommand(threadId, { type: 'get_fork_messages' })
+        .catch(() => null);
+      const forkPoints: Array<{ entryId: string; text: string }> = Array.isArray(forkRes?.messages)
+        ? forkRes.messages
+        : [];
+
+      let targetEntryId: string | undefined = forkPoints[userMessageIndex]?.entryId;
+      if (!targetEntryId && forkPoints.length > 0) {
+        const origNorm = origMsg.text.trim();
+        for (let i = forkPoints.length - 1; i >= 0; i--) {
+          if (forkPoints[i].text.trim() === origNorm) {
+            targetEntryId = forkPoints[i].entryId;
+            break;
+          }
+        }
+      }
+
+      if (targetEntryId) {
+        const res = await window.piDesktop?.rpcCommand(threadId, {
+          type: 'fork',
+          entryId: targetEntryId,
+        });
+        if (res?.cancelled) return;
+      } else if (userMessageIndex === 0) {
+        await window.piDesktop?.rpcCommand(threadId, { type: 'new_session' });
+      } else {
+        showToast('未能定位该历史消息的回退节点，请先刷新会话后重试');
+        return;
+      }
+
+      const now = Date.now();
+      const editedMsg: UIMessage = {
+        id: `user_${now}`,
+        role: 'user',
+        text: trimmed,
+        images: preservedImages,
+        timestamp: now,
+      };
+
+      setRuntimes((prev) => {
+        const cur = prev[threadId] ?? createEmptyRuntimeData();
+        return {
+          ...prev,
+          [threadId]: {
+            ...cur,
+            messages: [...cur.messages.slice(0, messageIndex), editedMsg],
+            isStreaming: true,
+            runStartedAt: now,
+            telemetry: startTelemetry(now),
+          },
+        };
+      });
+
+      const cmd: Record<string, any> = { type: 'prompt', message: trimmed };
+      if (preservedImages.length > 0) {
+        cmd.images = preservedImages.map((img) => ({
+          type: 'image',
+          data: img.data,
+          mimeType: img.mimeType || 'image/png',
+        }));
+      }
+      await window.piDesktop?.rpcCommand(threadId, cmd, 30_000);
+    } catch (err: any) {
+      showToast(`重新发送失败：${err?.message || String(err)}`);
+      setRuntimes((prev) => {
+        const cur = prev[threadId] ?? createEmptyRuntimeData();
+        return {
+          ...prev,
+          [threadId]: {
+            ...cur,
+            isStreaming: false,
+            runStartedAt: undefined,
+            telemetry: settleTelemetry(Date.now(), cur.telemetry),
+          },
+        };
+      });
+    }
+  };
+
+  const handleCloneThread = async () => {
+    if (!activeThreadId) return;
+    try {
+      await window.piDesktop?.rpcCommand(activeThreadId, { type: 'clone' });
+      await hydrateThread(activeThreadId);
+      showToast('已克隆当前分支');
+    } catch (err: any) {
+      showToast(`克隆失败：${err?.message || String(err)}`);
+    }
+  };
+
+  const handleExportHtml = async () => {
+    if (!activeThreadId) return;
+    try {
+      const res = await window.piDesktop?.rpcCommand(activeThreadId, { type: 'export_html' });
+      if (res?.path) {
+        showToast(`已导出到：${res.path}`);
+        window.piDesktop?.openInExplorer(res.path);
+      }
+    } catch (err: any) {
+      showToast(`导出失败：${err?.message || String(err)}`);
+    }
+  };
+
+  const handleChangePermissionMode = async (mode: PermissionMode) => {
+    if (!activeThreadId) return;
+    await window.piDesktop?.updateThread(activeThreadId, { permissionMode: mode });
+    await refreshStore();
+    await hydrateThread(activeThreadId, true);
+    showToast('执行权限模式已更新并重载 CLI');
+  };
+
+  const handleSwitchThreadEngine = async (nextEngine: AgentEngine) => {
+    if (!activeThreadId) return;
+    const current = store?.threads.find((t) => t.id === activeThreadId);
+    if (!current || (current.engine ?? 'pi') === nextEngine) return;
+    const provName =
+      store?.settings.cliProviders?.find((p) => p.id === nextEngine)?.displayName || nextEngine;
+
+    // 1. Optimistically switch engine + instantly hydrate cached models (< 10ms perceived switch)
+    const cached = engineModelsCache[nextEngine];
+    setStore((prev) =>
+      prev
+        ? {
+            ...prev,
+            threads: prev.threads.map((t) =>
+              t.id === activeThreadId
+                ? { ...t, engine: nextEngine, externalSessionId: undefined }
+                : t
+            ),
+          }
+        : prev
+    );
+    setRuntimes((prev) => {
+      const cur = prev[activeThreadId] ?? createEmptyRuntimeData();
+      return {
+        ...prev,
+        [activeThreadId]: {
+          ...cur,
+          currentModel: cached?.defaultModel ?? null,
+          availableModels: cached?.models ?? [],
+          availableThinkingLevels:
+            cached?.thinkingLevels ?? ['off', 'low', 'medium', 'high'],
+          loaded: false,
+        },
+      };
+    });
+    showToast(cached?.models?.length ? `已切换至 ${provName}` : `已切换至 ${provName}，正在同步模型…`);
+
+    // 2. Persist engine change & connect new CLI in background without blocking UI
+    await window.piDesktop?.updateThread(activeThreadId, { engine: nextEngine });
+    await hydrateThread(activeThreadId, true, nextEngine);
+    void refreshStore();
+  };
+
+  const handleOpenAgentProviders = useCallback(() => {
+    openSettingsAt('config');
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('open-agent-providers'));
+    }, 30);
+  }, [openSettingsAt]);
+
+  const handleRespondExtensionUI = async (response: Record<string, any>) => {
+    if (activeCodeReviewFlow && activeCodeReviewFlow.request.id === response.id) {
+      const flow = activeCodeReviewFlow;
+      const answer = response.answers?.review?.answers?.[0];
+      if (response.cancelled || (Array.isArray(response.answers?.review?.answers) && answer === undefined)) {
+        setCodeReviewFlow(null);
+        return true;
+      }
+      if (typeof answer !== 'string' || !answer.trim()) return false;
+      let target: CodeReviewTarget;
+      if (flow.phase === 'base' || flow.phase === 'commit') {
+        target = { kind: flow.phase, ref: answer.trim() };
+      } else if (answer === reviewScopeLabels.worktree) {
+        target = { kind: 'worktree' };
+      } else if (answer === reviewScopeLabels.turn && flow.recordId) {
+        target = { kind: 'turn', recordId: flow.recordId };
+      } else if (flow.refs.hasHead && (answer === reviewScopeLabels.base || answer === reviewScopeLabels.commit)) {
+        const phase = answer === reviewScopeLabels.base ? 'base' : 'commit';
+        const request = phase === 'base'
+          ? reviewQuestion('选择基准分支，或输入其他 Git 引用', flow.refs.branches.slice(0, 7).map((label) => ({ label })), true)
+          : reviewQuestion('选择最近的提交，或输入其他提交号', flow.refs.commits.map(({ id, subject }) => ({ label: id, description: subject })), true);
+        setCodeReviewFlow({ ...flow, phase, request });
+        return true;
+      } else {
+        return false;
+      }
+      setCodeReviewFlow(null);
+      void handleStartCodeReview(flow, target);
+      return true;
+    }
+    if (!activeThreadId) return false;
+    try {
+      const accepted = await window.piDesktop?.sendExtensionUIResponse(activeThreadId, response);
+      if (!accepted) showToast('这条提问或确认已失效');
+    } catch {
+      showToast('提交失败，请重试');
+      return false;
+    }
+    setRuntimes((prev) => {
+      const cur = prev[activeThreadId] ?? createEmptyRuntimeData();
+      return {
+        ...prev,
+        [activeThreadId]: { ...cur, pendingDialogs: cur.pendingDialogs.filter((dialog) => dialog.id !== response.id) },
+      };
+    });
+    return true;
+  };
+
+  const handleRunAutomation = async (item: AutomationItem) => {
+    const created = await window.piDesktop?.createThread(item.projectId, item.name);
+    await window.piDesktop?.markAutomationRun(item.id);
+    await refreshStore();
+    if (!created) return;
+    selectThread(created.id);
+    await hydrateThread(created.id);
+    // Queue prompt automatically
+    setDraftByThread((prev) => ({ ...prev, [created.id]: item.prompt }));
+    showToast(`已载入工作流「${item.name}」，按 Enter 即可发送`);
+  };
+
+  const currentRuntime = useMemo(() => {
+    if (isDraftNewChat || !activeThreadId) {
+      const cached = engineModelsCache[draftEngine];
+      if (cached) {
+        return {
+          ...createEmptyRuntimeData(),
+          availableModels: cached.models,
+          currentModel: cached.defaultModel,
+          availableThinkingLevels: cached.thinkingLevels,
+          loaded: true,
+        };
+      }
+      return createEmptyRuntimeData();
+    }
+    return runtimes[activeThreadId] ?? createEmptyRuntimeData();
+  }, [isDraftNewChat, activeThreadId, draftEngine, engineModelsCache, runtimes]);
+
+  const isCurrentModelsSyncing = Boolean(
+    !isDraftNewChat && activeThreadId && hydratingThreadIds[activeThreadId]
+  );
+
+  const handleSaveVoiceSettings = useCallback(
+    async (patch: Partial<VoiceSettings>) => {
+      setStore((prev) =>
+        prev
+          ? {
+              ...prev,
+              settings: {
+                ...prev.settings,
+                voice: { ...(prev.settings.voice ?? {}), ...patch },
+              },
+            }
+          : prev
+      );
+      const merged: VoiceSettings = { ...(store?.settings.voice ?? {}), ...patch };
+      await window.piDesktop?.updateSettings({ voice: merged });
+    },
+    [store?.settings.voice]
+  );
+
+  const currentStatus = activeThreadId ? statuses[activeThreadId] ?? null : null;
+  const turnReviews = activeThreadId && !isDraftNewChat
+    ? turnChangesByThread[activeThreadId] ?? EMPTY_TURN_CHANGES
+    : EMPTY_TURN_CHANGES;
+  const requestedReviewId = reviewSelection?.threadId === activeThreadId ? reviewSelection?.recordId : undefined;
+  const selectedTurnReview = requestedReviewId
+    ? turnReviews.find((record) => record.id === requestedReviewId)
+    : turnReviews.at(-1);
+
+  const allKnownAvailableModels = useMemo(() => {
+    const map = new Map<string, (typeof currentRuntime.availableModels)[number]>();
+    for (const rt of Object.values(runtimes)) {
+      for (const m of rt.availableModels ?? []) {
+        if (m?.provider && m?.id) {
+          map.set(`${m.provider}/${m.id}`, m);
+        }
+      }
+    }
+    return Array.from(map.values());
+  }, [runtimes]);
+
+  return (
+    <ImageContextMenu
+      onOpenTab={(image) => {
+        rightPanelRef.current?.openImage(image);
+        setRightPanelTab('newtab');
+        setRightPanelOpen(true);
+      }}
+      onAddToChat={(attachment) => {
+        setDraftAttachments((prev) => [...prev, attachment]);
+        setRightPanelExpanded(false);
+      }}
+      onNotify={showToast}
+    >
+    <div className="app-shell">
+      <TitleBar
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        canGoBack={navIndex > 0}
+        canGoForward={navIndex >= 0 && navIndex < navHistory.length - 1}
+        onGoBack={handleGoBack}
+        onGoForward={handleGoForward}
+        onNewChat={() => handleStartNewChat()}
+        onAddProject={handleOpenCreateProjectModal}
+        onOpenSkills={openPlugins}
+        onOpenSettings={() => openSettingsAt('account')}
+        onToggleRightPanel={() =>
+          setRightPanelOpen((v) => {
+            if (!v) setRightPanelTab('newtab');
+            else setRightPanelExpanded(false);
+            return !v;
+          })
+        }
+      />
+
+      <div className="workspace-body">
+        <IconRail
+          activeSection={activeSection}
+          onSelectSection={(sec) => {
+            if (sec === 'plugins') {
+              openPlugins();
+            } else if (sec === 'settings') {
+              openSettingsAt('account');
+            } else {
+              setActiveSection(sec);
+            }
+          }}
+          rightPanelOpen={rightPanelOpen}
+          rightPanelTab={rightPanelTab}
+          onOpenRightTab={(tab) => {
+            setRightPanelTab(tab);
+            setRightPanelOpen(true);
+          }}
+          enabledPluginCount={enabledPluginCount}
+        />
+
+        {activeSection === 'settings' ? (
+          <SettingsSidebar
+            open={sidebarOpen}
+            width={sidebarWidth}
+            isResizing={resizingPane === 'left'}
+            activeTab={settingsTab}
+            onSelectTab={(tab) => setSettingsTab(tab)}
+            searchQuery={settingsSearch}
+            onSearchChange={setSettingsSearch}
+            userDisplayName={store?.settings.userDisplayName ?? 'Workspace'}
+            userInitials={store?.settings.userInitials ?? 'PI'}
+            enabledSkillsCount={enabledSkillsCount}
+            agentTeamEnabled={Boolean(store?.settings.agentTeamEnabled)}
+          />
+        ) : activeSection === 'plugins' ? (
+          <ExtensionsSidebar
+            open={sidebarOpen}
+            width={sidebarWidth}
+            isResizing={resizingPane === 'left'}
+            activeTab={extensionsTab}
+            onSelectTab={setExtensionsTab}
+            plugins={store?.plugins ?? []}
+            enabledSkillsCount={enabledSkillsCount}
+            enabledRulesCount={enabledRulesCount}
+            selectedPluginId={inspectPluginRequest?.pluginId ?? null}
+            onSelectInstalledPlugin={(pluginId) => {
+              setExtensionsTab('plugins');
+              setInspectPluginRequest({ pluginId, nonce: Date.now() });
+            }}
+          />
+        ) : (
+          <Sidebar
+            open={sidebarOpen}
+            width={sidebarWidth}
+            isResizing={resizingPane === 'left'}
+            projects={store?.projects ?? []}
+            threads={store?.threads ?? []}
+            activeThreadId={activeThreadId}
+            isDraftNewChat={isDraftNewChat}
+            draftProjectId={draftProjectId}
+            activeSection={activeSection}
+            streamingThreadIds={streamingThreadIds}
+            enabledPluginCount={enabledPluginCount}
+            renameRequest={renameRequest}
+            onSelectThread={(id) => selectThread(id)}
+            onNewChat={() => handleStartNewChat()}
+            onCreateThread={handleCreateThread}
+            onAddProject={handleOpenCreateProjectModal}
+            onDropFolders={handleDropFoldersToProjects}
+            onTogglePinProject={async (id, pinned) => {
+              await window.piDesktop?.updateProject(id, { pinned });
+              await refreshStore();
+            }}
+            pendingGitProjects={pendingGitProjects}
+            onToggleProjectGit={(id, enabled) => void handleToggleProjectGit(id, enabled)}
+            onCreateProjectSubfolder={async (id) => {
+              try {
+                const updated = await window.piDesktop?.createProjectSubfolder(id);
+                await refreshStore();
+                if (updated) {
+                  showToast(`已创建并切换到：${updated.path}`);
+                }
+              } catch (err: any) {
+                showToast(`创建文件夹失败：${err?.message || '请检查目录权限'}`);
+              }
+            }}
+            onChangeProjectFolder={async (id) => {
+              const picked = await window.piDesktop?.pickProjectFolder();
+              if (!picked) return;
+              const updated = await window.piDesktop?.updateProject(id, { path: picked });
+              await refreshStore();
+              if (updated) {
+                showToast(`已切换项目目录：${updated.path}`);
+              }
+            }}
+            onRemoveProject={async (id) => {
+              await window.piDesktop?.removeProject(id);
+              const next = await refreshStore();
+              if (activeProject?.id === id) {
+                setActiveThreadId(next?.threads[0]?.id ?? null);
+              }
+              if (draftProjectId === id) {
+                setDraftProjectId(null);
+              }
+            }}
+            onTogglePinThread={handleTogglePinThread}
+            onRenameThread={handleRenameThread}
+            onForkThread={handleForkThreadById}
+            onRemoveThread={handleRemoveThreadById}
+            onOpenSkills={openPlugins}
+            onOpenSettings={() => openSettingsAt('account')}
+            onNotify={showToast}
+          />
+        )}
+
+        {sidebarOpen && (
+          <div
+            className={`pane-resizer ${resizingPane === 'left' ? 'dragging' : ''}`}
+            onMouseDown={startResizeLeft}
+            onDoubleClick={() => {
+              setSidebarWidth(264);
+              localStorage.setItem('pi-desk:sidebar-width', '264');
+            }}
+            title="左右拖拽调整侧边栏宽度，双击恢复默认"
+          />
+        )}
+
+        <main className="main-canvas">
+          {activeSection === 'plugins' && store ? (
+            <PluginsView
+              tab={extensionsTab}
+              onTabChange={setExtensionsTab}
+              plugins={store.plugins ?? []}
+              rules={store.rules ?? []}
+              skills={store.skills}
+              projects={store.projects}
+              activeProjectId={(isDraftNewChat ? draftProjectId : activeProject?.id) ?? undefined}
+              cliProviders={store.settings.cliProviders}
+              disableExtensions={store.settings.disableExtensions}
+              inspectPluginRequest={inspectPluginRequest}
+              onClearInspectPlugin={() => setInspectPluginRequest(null)}
+              onRefreshSkills={refreshSkills}
+              onUpdateProjectSkillOverride={async (projectId, skillId, value) => {
+                const project = store.projects.find((item) => item.id === projectId);
+                if (!project) throw new Error('找不到此项目');
+                const skillOverrides = { ...project.skillOverrides };
+                if (value === 'inherit') delete skillOverrides[skillId];
+                else skillOverrides[skillId] = value;
+                await window.piDesktop.updateProject(projectId, { skillOverrides });
+              }}
+              onNotify={showToast}
+            />
+          ) : activeSection === 'settings' && store ? (
+            <SettingsView
+              activeTab={settingsTab}
+              onSelectTab={(tab) => setSettingsTab(tab)}
+              extensionsTab={extensionsTab}
+              onExtensionsTabChange={setExtensionsTab}
+              settings={store.settings}
+              availableModels={allKnownAvailableModels}
+              providerDisplayNames={providerDisplayNames}
+              plugins={store.plugins ?? []}
+              rules={store.rules ?? []}
+              skills={store.skills}
+              projects={store.projects}
+              threads={store.threads}
+              activeProjectId={(isDraftNewChat ? draftProjectId : activeProject?.id) ?? undefined}
+              onSaveSettings={async (patch: Partial<AppSettings>) => {
+                await window.piDesktop?.updateSettings(patch);
+                setStore((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        settings: {
+                          ...prev.settings,
+                          ...patch,
+                          agentTeamRoleModels:
+                            patch.agentTeamRoleModels !== undefined
+                              ? {
+                                  ...(prev.settings.agentTeamRoleModels ?? {}),
+                                  ...patch.agentTeamRoleModels,
+                                }
+                              : prev.settings.agentTeamRoleModels,
+                        },
+                      }
+                    : prev
+                );
+              }}
+              onRefreshSkills={refreshSkills}
+              onUpdateProjectSkillOverride={async (projectId, skillId, value) => {
+                const project = store.projects.find((item) => item.id === projectId);
+                if (!project) throw new Error('找不到此项目');
+                const skillOverrides = { ...project.skillOverrides };
+                if (value === 'inherit') delete skillOverrides[skillId];
+                else skillOverrides[skillId] = value;
+                await window.piDesktop.updateProject(projectId, { skillOverrides });
+              }}
+              onNotify={showToast}
+            />
+          ) : activeSection === 'automations' ? (
+            <AutomationsView
+              automations={store?.automations ?? []}
+              projects={store?.projects ?? []}
+              onSaveAutomation={async (item) => {
+                await window.piDesktop?.upsertAutomation(item);
+                await refreshStore();
+                showToast('工作流已保存');
+              }}
+              onDeleteAutomation={async (id) => {
+                await window.piDesktop?.removeAutomation(id);
+                await refreshStore();
+              }}
+              onRunAutomation={handleRunAutomation}
+            />
+          ) : (
+            <>
+              {!(rightPanelOpen && rightPanelExpanded) && (
+                <ChatView
+                  project={activeProject}
+                  thread={activeThread}
+                  isDraftNewChat={isDraftNewChat}
+                  projects={store?.projects ?? []}
+                  cliProviders={store?.settings.cliProviders}
+                  draftProjectId={draftProjectId}
+                  draftPermissionMode={draftPermissionMode}
+                  draftEngine={draftEngine}
+                  draftBrowserTarget={draftBrowserTarget}
+                  onDraftBrowserTarget={setDraftBrowserTarget}
+                  projectPickerOpenSignal={projectPickerOpenSignal}
+                  onSelectDraftProject={(pid) => setDraftProjectId(pid)}
+                  onTriggerProjectPicker={() => setProjectPickerOpenSignal((n) => n + 1)}
+                  onChangeDraftPermissionMode={(m) => setDraftPermissionMode(m)}
+                  onChangeDraftEngine={(eng) => setDraftEngine(eng)}
+                  onSwitchThreadEngine={handleSwitchThreadEngine}
+                  onOpenAgentProviders={handleOpenAgentProviders}
+                  runtime={currentRuntime}
+                  modelsSyncing={isCurrentModelsSyncing}
+                  voiceSettings={store?.settings.voice}
+                  onSaveVoiceSettings={handleSaveVoiceSettings}
+                  onNotify={showToast}
+                  providerDisplayNames={providerDisplayNames}
+                  status={currentStatus}
+                  turnReviews={turnReviews}
+                  gitReviewFiles={gitState?.files ?? EMPTY_GIT_FILES}
+                  rightPanelOpen={rightPanelOpen}
+                  enabledSkillsCount={enabledSkillsCount}
+                  agentTeamEnabled={Boolean(store?.settings.agentTeamEnabled)}
+                  onToggleAgentTeam={async (enabled) => {
+                    setStore((prev) =>
+                      prev
+                        ? { ...prev, settings: { ...prev.settings, agentTeamEnabled: enabled } }
+                        : prev
+                    );
+                    await window.piDesktop?.updateSettings({ agentTeamEnabled: enabled });
+                  }}
+                  draftText={
+                    isDraftNewChat
+                      ? draftNewChatText
+                      : activeThreadId
+                        ? draftByThread[activeThreadId] ?? ''
+                        : ''
+                  }
+                  attachments={attachmentsByThread[attachmentDraftKey] ?? EMPTY_ATTACHMENTS}
+                  setAttachments={setDraftAttachments}
+                  onDraftChange={(val) => {
+                    if (isDraftNewChat) {
+                      setDraftNewChatText(val);
+                      return;
+                    }
+                    if (!activeThreadId) return;
+                    setDraftByThread((prev) => ({ ...prev, [activeThreadId]: val }));
+                  }}
+                  onAddProject={handleOpenCreateProjectModal}
+                  onCreateThread={handleCreateThread}
+                  onRenameThread={async (id, title) => {
+                    await window.piDesktop?.updateThread(id, { title });
+                    await window.piDesktop
+                      ?.rpcCommand(id, { type: 'set_session_name', name: title })
+                      .catch(() => {});
+                    await refreshStore();
+                  }}
+                  onDeleteThread={async (id) => {
+                    await window.piDesktop?.removeThread(id);
+                    const next = await refreshStore();
+                    setActiveThreadId(next?.threads[0]?.id ?? null);
+                  }}
+                  onCloneThread={handleCloneThread}
+                  onExportHtml={handleExportHtml}
+                  onRestartRuntime={() => {
+                    if (activeThreadId) {
+                      hydrateThread(activeThreadId, true);
+                      showToast('正在重载 Pi 进程与已启用 Skills…');
+                    }
+                  }}
+                  onToggleRightPanel={(tab) => {
+                    if (tab) {
+                      if (tab === 'changes') {
+                        setReviewSelection(null);
+                        setSelectedDiffFile(null);
+                        setReviewSource(turnReviews.length || !gitState?.isGitRepo ? 'turn' : 'git');
+                      }
+                      setRightPanelTab(tab);
+                      setRightPanelOpen(true);
+                    } else {
+                      setRightPanelOpen((v) => {
+                        if (!v) setRightPanelTab('newtab');
+                        else setRightPanelExpanded(false);
+                        return !v;
+                      });
+                    }
+                  }}
+                  onOpenChangedFileDiff={(filePath, recordId) => {
+                    setReviewSelection(recordId && activeThreadId ? { threadId: activeThreadId, recordId } : null);
+                    setReviewSource(recordId ? 'turn' : 'git');
+                    setSelectedDiffFile(filePath);
+                    setGitReviewRequest((request) => request + 1);
+                    setRightPanelTab('changes');
+                    setRightPanelOpen(true);
+                  }}
+                  codeReviewEnabled={Boolean(gitState?.isGitRepo && !reviewSourceThread?.codeReview)}
+                  codeReviewDialog={activeCodeReviewFlow?.request ?? null}
+                  onOpenCodeReview={(instructions) => void handleOpenCodeReview(instructions)}
+                  onSend={handleSend}
+                  onAbort={handleAbort}
+                  onClearQueue={handleClearQueue}
+                  onChangePermissionMode={handleChangePermissionMode}
+                  onSelectModel={handleSelectModel}
+                  onSelectThinking={handleSelectThinking}
+                  onCompact={handleCompact}
+                  onBranchToNewChat={handleBranchToNewChat}
+                  onEditUserMessage={handleEditUserMessage}
+                  onRespondExtensionUI={handleRespondExtensionUI}
+                  onCopyText={(text) => {
+                    navigator.clipboard?.writeText(text).catch(() => {});
+                    showToast('已复制到剪贴板');
+                  }}
+                  onOpenSkills={() => openSettingsAt('skills')}
+                  rules={store?.rules ?? []}
+                  managedSkills={store?.skills ?? []}
+                  plugins={store?.plugins ?? []}
+                  mediaModels={store?.settings.mediaModels ?? []}
+                  defaultImageModelId={store?.settings.defaultImageModelId}
+                  defaultVideoModelId={store?.settings.defaultVideoModelId}
+                  onOpenRules={() => {
+                    setExtensionsTab('rules');
+                    setActiveSection('plugins');
+                    setSidebarOpen(true);
+                  }}
+                  onOpenMediaModels={(kind) => {
+                    openSettingsAt('config');
+                    window.setTimeout(() => {
+                      window.dispatchEvent(new CustomEvent('open-media-models', { detail: { kind } }));
+                    }, 60);
+                  }}
+                />
+              )}
+
+              {rightPanelOpen && !rightPanelExpanded && (
+                <div
+                  className={`pane-resizer ${resizingPane === 'right' ? 'dragging' : ''}`}
+                  style={{ margin: '0 -4px' }}
+                  onMouseDown={startResizeRight}
+                  onDoubleClick={() => {
+                    setRightPanelWidth(340);
+                    localStorage.setItem('pi-desk:right-width', '340');
+                  }}
+                  title="左右拖拽调整右侧面板宽度，双击恢复默认"
+                />
+              )}
+
+              <RightPanel
+                ref={rightPanelRef}
+                open={rightPanelOpen}
+                width={rightPanelWidth}
+                expanded={rightPanelExpanded}
+                onToggleExpand={() => setRightPanelExpanded((v) => !v)}
+                activeTab={rightPanelTab}
+                onChangeTab={setRightPanelTab}
+                onClose={() => {
+                  setRightPanelOpen(false);
+                  setRightPanelExpanded(false);
+                }}
+                project={isDraftNewChat ? reviewProject : activeProject}
+                threadId={activeThreadId}
+                pendingGitProjects={pendingGitProjects}
+                onToggleProjectGit={(id, enabled) => void handleToggleProjectGit(id, enabled)}
+                isGitRepo={Boolean(gitState?.isGitRepo)}
+                gitBranch={gitState?.branch ?? ''}
+                gitFiles={gitState?.files ?? EMPTY_GIT_FILES}
+                turnFiles={selectedTurnReview?.files ?? EMPTY_GIT_FILES}
+                turnReviewId={requestedReviewId ?? selectedTurnReview?.id}
+                historicalTurnReview={Boolean(requestedReviewId && requestedReviewId !== turnReviews.at(-1)?.id)}
+                reviewSource={reviewSource}
+                onChangeReviewSource={(src) => {
+                  setReviewSource(src);
+                  setSelectedDiffFile(null);
+                }}
+                selectedDiffFile={selectedDiffFile}
+                gitReviewRequest={gitReviewRequest}
+                onSelectDiffFile={setSelectedDiffFile}
+                onRefreshGit={() => {
+                  void refreshGit();
+                  if (activeThreadId && !isDraftNewChat) {
+                    void refreshTurnChanges(activeThreadId);
+                  }
+                }}
+                onInsertMention={(relPath) => {
+                  if (isDraftNewChat) {
+                    setDraftNewChatText((cur) => (cur ? `${cur} @${relPath} ` : `@${relPath} `));
+                    showToast(`已引用 @${relPath}`);
+                    return;
+                  }
+                  if (!activeThreadId) return;
+                  setDraftByThread((prev) => {
+                    const cur = prev[activeThreadId] ?? '';
+                    const next = cur ? `${cur} @${relPath} ` : `@${relPath} `;
+                    return { ...prev, [activeThreadId]: next };
+                  });
+                  showToast(`已引用 @${relPath}`);
+                }}
+                onFork={handleFork}
+                status={currentStatus}
+              />
+            </>
+          )}
+        </main>
+      </div>
+
+      <CreateProjectModal
+        open={createProjectModalOpen}
+        onClose={() => setCreateProjectModalOpen(false)}
+        onCreate={handleCreateProject}
+        onNotify={showToast}
+      />
+
+      {toast && <div className="toast-banner">{toast}</div>}
+    </div>
+    </ImageContextMenu>
+  );
+};

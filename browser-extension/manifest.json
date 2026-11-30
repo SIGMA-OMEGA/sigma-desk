@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Sigma Desk 浏览器连接",
+  "version": "1.0.0",
+  "description": "将现有浏览器标签页连接到本机 Sigma Desk。",
+  "minimum_chrome_version": "120",
+  "permissions": ["tabs", "scripting", "storage", "alarms", "debugger"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "worker.js" },
+  "action": { "default_title": "Sigma Desk 浏览器连接", "default_popup": "popup.html" }
+}

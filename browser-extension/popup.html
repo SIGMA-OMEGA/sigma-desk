@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Sigma Desk 浏览器连接</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <h1>Sigma Desk</h1>
+  <p id="status" aria-live="polite">正在检查连接…</p>
+  <form id="connect" hidden>
+    <label>连接码<input id="code" required autocomplete="off" spellcheck="false"></label>
+    <label>浏览器配置名称 <span>（可选）</span><input id="profile" maxlength="64" placeholder="例如 工作账号"></label>
+    <button id="submit" type="submit">连接已打开的标签页</button>
+  </form>
+  <button id="disconnect" type="button" hidden>断开连接</button>
+</body>
+</html>
