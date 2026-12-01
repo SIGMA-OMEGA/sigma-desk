@@ -27,5 +27,8 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: sigma-desk-windows-x64
-          path: release/Sigma-Desk-*-windows-x64-setup.exe
+          path: |
+            release/Sigma-Desk-*-windows-x64-setup.exe
+            release/Sigma-Desk-*-windows-x64-setup.exe.blockmap
+            release/latest.yml
           if-no-files-found: error

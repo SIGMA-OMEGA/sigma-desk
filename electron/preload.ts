@@ -7,6 +7,7 @@ const api = {
   windowToggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),
   windowClose: () => ipcRenderer.invoke('window:close'),
   windowIsMaximized: () => ipcRenderer.invoke('window:is-maximized'),
+  checkForUpdates: () => ipcRenderer.invoke('app:check-for-updates'),
   onWindowMaximizedChange: (cb: (maximized: boolean) => void) => {
     const listener = (_: unknown, maximized: boolean) => cb(maximized);
     ipcRenderer.on('window:maximized-changed', listener);

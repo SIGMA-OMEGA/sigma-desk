@@ -1,6 +1,6 @@
 {
   "name": "pi-codex-desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "A desktop workspace for Pi and other coding agents",
   "author": "Sigma Desk contributors",
@@ -21,6 +21,7 @@
   },
   "dependencies": {
     "@types/katex": "^0.16.8",
+    "electron-updater": "6.8.12",
     "katex": "^0.19.1",
     "lucide-react": "^0.511.0",
     "marked": "^15.0.12",

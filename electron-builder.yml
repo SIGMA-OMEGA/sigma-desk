@@ -3,6 +3,12 @@ productName: Sigma Desk
 directories:
   output: release
 asar: false
+publish:
+  provider: github
+  owner: SIGMA-OMEGA
+  repo: sigma-desk
+  private: false
+electronUpdaterCompatibility: '>=2.16'
 files:
   - dist/**/*
   - dist-electron/**/*
@@ -19,6 +25,7 @@ win:
 nsis:
   oneClick: false
   perMachine: false
+  deleteAppDataOnUninstall: false
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Sigma Desk

@@ -17,9 +17,12 @@ import {
   shell,
   webContents,
 } from 'electron';
+import { autoUpdater } from 'electron-updater';
+import { AppUpdates } from './app-updates';
 import { localImagePath, stageImageFile, type ImageFileSource } from './image-files';
 import {
   cancelMediaGeneration,
+  hasActiveMediaGeneration,
   resolveMediaBaseUrl,
   resolveMediaModelApiKey,
   runMediaGeneration,
@@ -88,6 +91,7 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow: BrowserWindow | null = null;
+let appUpdates: AppUpdates | undefined;
 let store: AppStore;
 let skillsManager: SkillsManager;
 let memoryManager: MemoryManager;
@@ -424,6 +428,17 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('window:close', () => mainWindow?.close());
   ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
+  ipcMain.handle('app:check-for-updates', async (event) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return;
+    if (appUpdates) {
+      await appUpdates.check(true);
+    } else {
+      await dialog.showMessageBox(mainWindow, {
+        type: 'info', title: '检查更新', message: '应用内更新适用于 Windows x64 安装版',
+        detail: `当前版本 ${app.getVersion()}`, buttons: ['确定'],
+      });
+    }
+  });
 
   // Store & Settings
   ipcMain.handle('store:get', () => store.getSnapshot());
@@ -2166,8 +2181,29 @@ app.whenReady().then(async () => {
   agyManager = new AgyAcpManager(store, emitEvent, emitStatus, (threadId) => deskBridge?.browserTool(threadId));
   codexManager = new CodexRpcManager(store, emitEvent, emitStatus, (threadId) => deskBridge?.browserTool(threadId));
 
+  if (app.isPackaged && process.platform === 'win32' && process.arch === 'x64') {
+    appUpdates = new AppUpdates(autoUpdater, {
+      async show({ message, detail, buttons, type = 'info' }) {
+        if (!mainWindow || mainWindow.isDestroyed()) return false;
+        const result = await dialog.showMessageBox(mainWindow, {
+          type, title: 'Sigma Desk 更新', message, detail: [detail, `当前版本 ${app.getVersion()}`].filter(Boolean).join('\n\n'),
+          buttons: buttons ?? ['确定'], defaultId: 0, cancelId: 0, noLink: true,
+        });
+        return Boolean(buttons && result.response === 1);
+      },
+      showProgress: (fraction) => mainWindow?.setProgressBar(fraction),
+      hasActiveWork: () => hasActiveMediaGeneration() || store.getSnapshot().threads.some(({ id }) => {
+        const proto = getThreadProtocol(id);
+        const manager = proto === 'acp' ? agyManager : proto === 'codex-app-server' ? codexManager : rpcManager;
+        return manager.getStatus(id).state === 'streaming' || workspaceChangesTracker.hasActiveTurn(id);
+      }),
+    });
+  }
   registerIpcHandlers();
   createWindow();
+  mainWindow?.webContents.once('did-finish-load', () => {
+    void appUpdates?.check().catch(() => {});
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

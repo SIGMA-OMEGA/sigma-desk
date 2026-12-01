@@ -186,6 +186,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 
           {openMenu === 'help' && (
             <div className="titlebar-menu-dropdown" style={{ left: 126 }}>
+              <button className="menu-item" onClick={() => runAndClose(() => void window.piDesktop?.checkForUpdates().catch(console.error))}>
+                <span>检查更新</span>
+              </button>
+              <div className="menu-divider" />
               <button className="menu-item" onClick={() => runAndClose(onOpenSettings)}>
                 <span>CLI 运行时状态与配置</span>
               </button>

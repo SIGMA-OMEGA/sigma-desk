@@ -572,6 +572,7 @@ declare global {
       windowToggleMaximize: () => Promise<boolean>;
       windowClose: () => Promise<void>;
       windowIsMaximized: () => Promise<boolean>;
+      checkForUpdates: () => Promise<void>;
       onWindowMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
 
       getStore: () => Promise<AppStoreData>;

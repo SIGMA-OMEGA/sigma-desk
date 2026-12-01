@@ -412,6 +412,10 @@ function appendMediaTurnToSession(
   }
 }
 
+export function hasActiveMediaGeneration(): boolean {
+  return activeMediaAbortControllers.size > 0;
+}
+
 export function cancelMediaGeneration(threadId: string): boolean {
   const ctrl = activeMediaAbortControllers.get(threadId);
   if (!ctrl) return false;

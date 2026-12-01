@@ -4,6 +4,7 @@
 
 - Sigma Desk 由 Electron 主进程和 React 渲染进程组成。主进程及 CLI 适配器位于 `electron/`，渲染界面位于 `src/`。渲染进程通过 `electron/preload.ts` 暴露的 `window.piDesktop` 访问主进程能力。
 - 开发时使用 `npm run dev`。`启动.bat` 优先加载已有的 `dist/` 和 `dist-electron/`。`npm run dist:win` 生成带图标和快捷方式的 Windows x64 安装包。安装版保留外部 CLI 可读的扩展文件，并从用户自己的配置目录读取账户和凭证。
+- 应用内更新仅在 Windows x64 安装版启用，使用 `electron-builder.yml` 配置的公开 GitHub Releases。下载和重启安装分别由用户确认，退出应用时不会自动安装。保持应用 ID 和用户数据目录兼容，以支持覆盖升级。
 - 对话由 `src/App.tsx` 汇总 CLI 事件和历史会话记录。会话及应用设置保存在 Electron 用户数据目录，渲染层改动应兼容既有记录。Codex 与 Antigravity 写入本地 `.jsonl` 会话时均补齐 `usage.totalTokens` 与 `usage.cost`，且 `electron/pi-rpc.ts` 启动前会自动修复历史跨 CLI 会话中缺失 `usage` 的助手消息，避免切换回 Pi 时报 `reading 'totalTokens'`。
 - Pi CLI 会以 `--no-skills` 启动。由 Sigma Desk 管理并启用的 Skill 通过显式参数传入。
 - Pi 核心扩展与目标步骤卡（`electron/pi-desk-core-extension.mjs`、`electron/desk-bridge.ts`、`src/components/MessageItem.tsx`）：Pi 会话默认加载 `pi-desk-core-extension.mjs`（除非关闭扩展），提供原生 `update_steps` 任务步骤规划工具以及本地认证桥接工具（`sigma_discover_skills`、`sigma_save_skill`、`sigma_set_skill_scope`、`sigma_import_skill`、`sigma_save_rule`、`sigma_memory_read`、`sigma_memory_write`、`sigma_session_search`、`sigma_manage_conversations`、`sigma_save_automation`），工具落盘后通过 `store:changed` 实时刷新界面。聊天步骤卡仅渲染真实结构化目标步骤（`update_steps` / Codex `update_plan` / Claude `TodoWrite` / ACP `plan_update`），不再把底层 Shell 命令流水冒充为目标步骤。
@@ -57,6 +58,14 @@ npm run dist:win
 ```
 
 `npm run dist:win` 将安装包写入 `release/`。`electron-builder.yml` 定义安装和快捷方式，`assets/` 存放应用图标。打包清单包含构建产物及许可文件，CLI 账户、API Key、会话和本地语音模型由用户各自配置。
+
+### 发布可应用内更新的版本
+
+1. 提升 `package.json` 和 `package-lock.json` 的版本号并构建 Windows 安装包。Windows CI 的构建产物也可用于发布。
+2. 在 GitHub Releases 为对应 `v版本号` 建立稳定版草稿，上传**同一次构建**生成的 `Sigma-Desk-*-windows-x64-setup.exe`、其 `.blockmap` 和 `latest.yml`，核对版本后再发布。`npm run dist:win` 只构建文件。GitHub Actions 也只归档构建产物。
+3. `electron/app-updates.ts` 串行处理检查、下载和安装，检查安装包名称与版本，下载校验由 `electron-updater` 执行。开发运行跳过启动检查。确认后若仍有对话或媒体任务运行，应先等待任务结束，再从「帮助 → 检查更新」安装。
+
+找不到 `latest.yml` 时检查最新稳定版 Release 的附件，未发布的草稿和预览版不会送达稳定版用户。v0.1.0 需先手动覆盖安装一次。当前安装包沿用未签名的发布方式，同时使用 GitHub 发布源和 `latest.yml` 中的 SHA-512 校验下载完整性。
 
 贡献代码前请运行类型检查和测试。提交问题时请附复现步骤，并对日志中的账户、凭证和本地路径脱敏。项目源代码采用 [MIT 许可证](../LICENSE)，第三方组件的许可见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 

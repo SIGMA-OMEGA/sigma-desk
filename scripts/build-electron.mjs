@@ -12,7 +12,7 @@ await esbuild.build({
   platform: 'node',
   format: 'cjs',
   target: 'node20',
-  external: ['electron'],
+  external: ['electron', 'electron-updater'],
   sourcemap: true,
 });
 
