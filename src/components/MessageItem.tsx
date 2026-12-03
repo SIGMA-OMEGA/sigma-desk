@@ -3,6 +3,7 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  CirclePause,
   XCircle,
   ChevronDown,
   ChevronRight,
@@ -1111,23 +1112,26 @@ export const MessageItem: React.FC<MessageItemProps> = ({
 
   const checklistCard = showChecklistCard ? (
     <div className={`steps-checklist-card ${placeChecklistBelowTimeline ? 'is-following' : ''}`}>
-      {checklistItems.map((item, idx) => (
-        <div
-          key={`${idx}-${item.title}`}
-          className={`steps-checklist-row is-${item.status}`}
-        >
-          {item.status === 'done' ? (
-            <CheckCircle2 size={15} strokeWidth={1.75} className="steps-checklist-ico done" />
-          ) : item.status === 'in_progress' ? (
-            <Loader2 size={15} strokeWidth={1.9} className="spin steps-checklist-ico active" />
-          ) : item.status === 'failed' ? (
-            <XCircle size={15} strokeWidth={1.75} className="steps-checklist-ico failed" />
-          ) : (
-            <Circle size={15} strokeWidth={1.6} className="steps-checklist-ico pending" />
-          )}
-          <span className="steps-checklist-title">{item.title}</span>
-        </div>
-      ))}
+      {checklistItems.map((item, idx) => {
+        const status = item.status === 'in_progress' && !isStreaming ? 'interrupted' : item.status;
+        return (
+          <div key={`${idx}-${item.title}`} className={`steps-checklist-row is-${status}`}>
+            {status === 'done' ? (
+              <CheckCircle2 size={15} strokeWidth={1.75} className="steps-checklist-ico done" />
+            ) : status === 'in_progress' ? (
+              <Loader2 size={15} strokeWidth={1.9} className="spin steps-checklist-ico active" />
+            ) : status === 'interrupted' ? (
+              <CirclePause size={15} strokeWidth={1.75} className="steps-checklist-ico" aria-hidden="true" />
+            ) : status === 'failed' ? (
+              <XCircle size={15} strokeWidth={1.75} className="steps-checklist-ico failed" />
+            ) : (
+              <Circle size={15} strokeWidth={1.6} className="steps-checklist-ico pending" />
+            )}
+            <span className="steps-checklist-title">{item.title}</span>
+            {status === 'interrupted' && <span className="steps-checklist-status">未完成</span>}
+          </div>
+        );
+      })}
     </div>
   ) : null;
 
@@ -1174,7 +1178,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({
               <StepsProgressRing
                 done={checklistDoneCount}
                 total={checklistItems.length}
-                spinning={Boolean(message.isStreaming && checklistHasActive)}
+                spinning={isStreaming && checklistHasActive}
               />
               <span>
                 {checklistDoneCount}/{checklistItems.length} 步骤

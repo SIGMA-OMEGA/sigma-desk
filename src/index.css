@@ -2086,6 +2086,12 @@ textarea {
   word-break: break-word;
 }
 
+.steps-checklist-status {
+  flex-shrink: 0;
+  color: #64748b;
+  font-size: 12px;
+}
+
 /* Inline Clickable File / Image Chips inside Markdown (Reference Images 4, 6, 7) */
 .md-prose a.md-file-link {
   display: inline-flex;
