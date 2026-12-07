@@ -32,6 +32,7 @@ import { UsageAnalyticsView } from './UsageAnalyticsView';
 import { MemoryPersonalizationPanel } from './MemoryPersonalizationPanel';
 import { BrowserSettingsPanel } from './BrowserSettingsPanel';
 import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
+import { useVoiceModelInstall } from './useVoiceModelInstall';
 import { CliProviderIcon } from './CliProviderIcons';
 import type { CodexSettingsTab } from './SettingsSidebar';
 import { STANDALONE_CONVERSATIONS_PROJECT_ID } from '../types/pi';
@@ -298,8 +299,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [voiceUrlDraft, setVoiceUrlDraft] = useState(settings.voice?.sttBaseUrl ?? '');
   const [voiceModelDraft, setVoiceModelDraft] = useState(settings.voice?.sttModel ?? '');
   const [voiceKeyDraft, setVoiceKeyDraft] = useState(settings.voice?.sttApiKey ?? '');
-  const [hasLocalParaformer, setHasLocalParaformer] = useState(true);
+  const [hasLocalParaformer, setHasLocalParaformer] = useState<boolean | null>(null);
   const [localParaformerLabel, setLocalParaformerLabel] = useState('本地离线 Paraformer-zh（实时流式 · 自动标点）');
+  const voiceModel = useVoiceModelInstall();
+  const voiceModelReady = hasLocalParaformer || voiceModel.installed;
 
   useEffect(() => {
     setVoiceEngineDraft(settings.voice?.sttEngine === 'api' ? 'api' : 'local-paraformer');
@@ -1137,7 +1140,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="codex-setting-meta">
                   <div className="codex-setting-title">语音识别引擎</div>
                   <div className="codex-setting-desc">
-                    默认使用内置本地离线 Paraformer-zh 实时流式模型，也可切换为外部语音转写 API（Whisper / SenseVoice）
+                    可安装 Paraformer-zh 离线模型，也可使用语音转写 API（Whisper / SenseVoice）。
                   </div>
                 </div>
                 <div className="codex-setting-control">
@@ -1178,27 +1181,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="codex-setting-row">
                   <div className="codex-setting-meta">
                     <div className="codex-setting-title">
-                      {hasLocalParaformer ? localParaformerLabel : '本地离线 Paraformer-zh'}
+                      {voiceModelReady ? localParaformerLabel : '本地离线 Paraformer-zh'}
                     </div>
                     <div className="codex-setting-desc">
-                      {hasLocalParaformer
-                        ? '默认引擎 · 内置 sherpa-onnx + Paraformer-zh INT8 + Silero VAD + CT-Transformer 自动标点，完全离线免 API Key，边说边实时出字。'
-                        : '未在 vendor/voice-runtime 中检测到本地模型文件，请检查模型目录或切换为「语音转写 API」。'}
+                      {voiceModelReady ? '可离线实时转写和自动添加标点。' : hasLocalParaformer === false ? '安装后可离线转写，无需 API Key。' : '正在检查本地模型…'}
                     </div>
+                    {voiceModel.error && !voiceModelReady && <p className="voice-model-error" role="alert">{voiceModel.error}</p>}
                   </div>
                   <div className="codex-setting-control">
-                    <span
+                    {voiceModelReady ? <span
                       className="codex-setting-value"
                       style={{
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: 6,
-                        color: hasLocalParaformer ? '#16a34a' : '#dc2626',
+                        color: 'var(--success, #16a34a)',
                       }}
                     >
-                      {hasLocalParaformer ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
-                      {hasLocalParaformer ? '离线模型已就绪' : '未检测到模型'}
-                    </span>
+                      <CheckCircle2 size={14} /> 离线模型已就绪
+                    </span> : hasLocalParaformer === false && (
+                      <button className="btn" type="button" disabled={voiceModel.busy} onClick={() => void voiceModel.install()}>
+                        {voiceModel.label}
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

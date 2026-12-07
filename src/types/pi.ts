@@ -863,6 +863,8 @@ declare global {
         hasSttApi: boolean;
         sttLabel?: string;
       }>;
+      installLocalVoiceModel: () => Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
+      onLocalVoiceInstallProgress: (cb: (progress: import('../../electron/voice-runtime-installer').VoiceModelProgress) => void) => () => void;
       warmupLocalVoice: () => Promise<{ ok: boolean; loadMs?: number; error?: string }>;
       transcribeAudio: (input: {
         audioBase64: string;

@@ -2514,6 +2514,96 @@ textarea {
   background: var(--bg-hover);
 }
 
+.chat-text-menu,
+.chat-selection-actions {
+  position: fixed;
+  z-index: 52;
+  padding: 4px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.13);
+  color: var(--text-primary);
+}
+
+.chat-text-menu { display: grid; min-width: 172px; }
+.chat-selection-actions { display: flex; gap: 3px; }
+.chat-text-menu button,
+.chat-selection-actions button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chat-text-menu button:hover,
+.chat-selection-actions button:hover { background: var(--bg-hover); }
+.chat-text-menu button:focus-visible,
+.chat-selection-actions button:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: -2px; }
+.chat-text-menu kbd { color: var(--text-muted); font-size: 11px; }
+
+.right-drawer.has-side-chat { position: relative; }
+.right-drawer.has-side-chat > :not(.side-chat-pane) { visibility: hidden; }
+.side-chat-pane {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-canvas);
+}
+.side-chat-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.side-chat-header h2 { flex: 1; margin: 0; font-size: 13px; font-weight: 550; }
+.side-chat-scroll { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
+.side-chat-messages { display: flex; flex-direction: column; gap: 18px; }
+.side-chat-quote {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--border-card);
+  color: var(--text-secondary);
+  max-height: 10em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.side-chat-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 8px;
+  margin: 0 12px 12px;
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+}
+.side-chat-composer textarea {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  resize: vertical;
+  padding: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+}
+.voice-model-install-button { margin-top: 8px; }
+.voice-model-error { margin: 6px 0 0; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.side-chat-pane > .voice-model-error { margin: 0 12px 8px; }
+
 .image-context-menu button:focus-visible {
   outline: 2px solid var(--accent-blue);
   outline-offset: -2px;

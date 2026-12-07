@@ -41,6 +41,7 @@ export interface RightPanelHandle {
 interface RightPanelProps {
   ref?: React.Ref<RightPanelHandle>;
   open: boolean;
+  sideChat?: React.ReactNode;
   width: number;
   isResizing?: boolean;
   expanded: boolean;
@@ -269,6 +270,7 @@ const WebviewTabPane: React.FC<WebviewTabPaneProps> = ({ panelId, url, onUpdateT
 export const RightPanel: React.FC<RightPanelProps> = ({
   ref,
   open,
+  sideChat,
   width,
   isResizing = false,
   expanded,
@@ -691,7 +693,7 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
     <aside
       className={`right-drawer codex-browser-drawer ${expanded ? 'expanded full-view' : ''} ${
         visible ? '' : 'collapsed'
-      } ${isResizing ? 'resizing' : ''}`}
+      } ${isResizing ? 'resizing' : ''} ${sideChat ? 'has-side-chat' : ''}`}
       style={panelStyle}
     >
       {/* Browser-style Top Tab Bar (Codex Screenshot 5) */}
@@ -1350,6 +1352,7 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
           </div>
         )}
       </div>
+      {sideChat}
     </aside>
   );
 };

@@ -4,6 +4,7 @@ import { TitleBar } from './components/TitleBar';
 import { IconRail } from './components/IconRail';
 import { Sidebar } from './components/Sidebar';
 import { ChatView } from './components/ChatView';
+import { SideChat } from './components/SideChat';
 import { RightPanel, type RightPanelHandle } from './components/RightPanel';
 import { ImageContextMenu } from './components/ImageContextMenu';
 import { SettingsSidebar, type CodexSettingsTab } from './components/SettingsSidebar';
@@ -469,6 +470,14 @@ export const App: React.FC = () => {
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('newtab');
   const [rightPanelExpanded, setRightPanelExpanded] = useState(false);
+  const [sideChat, setSideChat] = useState<{
+    id: number;
+    quote: string;
+    engine: AgentEngine;
+    preference?: ChatPreference;
+    threadId?: string;
+  } | null>(null);
+  const sideChatId = useRef(0);
   const rightPanelRef = useRef<RightPanelHandle>(null);
   const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
   const [gitReviewRequest, setGitReviewRequest] = useState(0);
@@ -2378,6 +2387,55 @@ export const App: React.FC = () => {
     })();
   };
 
+  const addQuoteToChat = (text: string) => {
+    const quote = text.split('\n').map((line) => `> ${line}`).join('\n');
+    const append = (draft: string) => `${draft.trimEnd()}${draft.trim() ? '\n\n' : ''}${quote}\n\n`;
+    if (isDraftNewChat) setDraftNewChatText(append);
+    else if (activeThreadId) setDraftByThread((previous) => ({ ...previous, [activeThreadId]: append(previous[activeThreadId] ?? '') }));
+    setComposerFocusSignal((value) => value + 1);
+  };
+
+  const openSideChat = (text: string) => {
+    const engine = activeThread?.engine ?? draftEngine;
+    const model = activeThreadId ? runtimes[activeThreadId]?.currentModel : null;
+    setRightPanelExpanded(false);
+    setSideChat({
+      id: ++sideChatId.current,
+      quote: text,
+      engine,
+      preference: model ? { model: { provider: model.provider, id: model.id } } : recentChatPreferences.byEngine[engine],
+    });
+  };
+
+  const sendSideChat = async (chat: NonNullable<typeof sideChat>, question: string) => {
+    if (chat.threadId) {
+      await sendThreadPrompt(chat.threadId, question, []);
+      return;
+    }
+    const title = `侧边问答 · ${question.replace(/\s+/g, ' ').slice(0, 30)}`;
+    const thread = await window.piDesktop?.createThread(STANDALONE_CONVERSATIONS_PROJECT_ID, title, 'readonly', chat.engine);
+    if (!thread) throw new Error('无法创建侧边聊天，请重试。');
+    const pending = { cancelled: false };
+    startingFirstPrompts.current.set(thread.id, pending);
+    setStore((previous) => previous && !previous.threads.some((item) => item.id === thread.id)
+      ? { ...previous, threads: [thread, ...previous.threads] } : previous);
+    setSideChat((previous) => previous?.id === chat.id ? { ...previous, threadId: thread.id } : previous);
+    const quote = chat.quote.split('\n').map((line) => `> ${line}`).join('\n');
+    try {
+      await sendThreadPrompt(thread.id, `${quote}\n\n${question}`, [], undefined, {
+        engine: thread.engine ?? chat.engine, pending, preference: chat.preference, title,
+      });
+    } finally {
+      startingFirstPrompts.current.delete(thread.id);
+    }
+  };
+
+  const copyChatText = (text: string) => {
+    void navigator.clipboard.writeText(text)
+      .then(() => showToast('已复制到剪贴板'))
+      .catch(() => showToast('复制失败，请重试'));
+  };
+
   const handleOpenCodeReview = async (instructions: string) => {
     if (!reviewProject || !window.piDesktop) {
       showToast('请先选择要审查的 Git 项目');
@@ -2473,22 +2531,22 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleAbort = async () => {
-    if (!activeThreadId) return;
-    const pendingPrompt = startingFirstPrompts.current.get(activeThreadId);
+  const abortThread = async (threadId: string | null) => {
+    if (!threadId) return;
+    const pendingPrompt = startingFirstPrompts.current.get(threadId);
     if (pendingPrompt?.media) {
-      await window.piDesktop?.cancelMediaGeneration(activeThreadId).catch(() => {});
+      await window.piDesktop?.cancelMediaGeneration(threadId).catch(() => {});
       showToast('已请求中止当前运行');
       return;
     }
     if (pendingPrompt) {
       pendingPrompt.cancelled = true;
       setRuntimes((prev) => {
-        const current = prev[activeThreadId];
+        const current = prev[threadId];
         if (!current) return prev;
         return {
           ...prev,
-          [activeThreadId]: {
+          [threadId]: {
             ...current,
             isStreaming: false,
             runStartedAt: undefined,
@@ -2500,11 +2558,12 @@ export const App: React.FC = () => {
       showToast('已取消发送');
       return;
     }
-    await window.piDesktop?.cancelMediaGeneration(activeThreadId).catch(() => {});
-    await window.piDesktop?.rpcCommand(activeThreadId, { type: 'clear_queue' }).catch(() => {});
-    await window.piDesktop?.rpcCommand(activeThreadId, { type: 'abort' }).catch(() => {});
+    await window.piDesktop?.cancelMediaGeneration(threadId).catch(() => {});
+    await window.piDesktop?.rpcCommand(threadId, { type: 'clear_queue' }).catch(() => {});
+    await window.piDesktop?.rpcCommand(threadId, { type: 'abort' }).catch(() => {});
     showToast('已请求中止当前运行');
   };
+  const handleAbort = () => abortThread(activeThreadId);
 
   const handleClearQueue = async () => {
     if (!activeThreadId) return;
@@ -2900,6 +2959,25 @@ export const App: React.FC = () => {
     }, 30);
   }, [openSettingsAt]);
 
+  const respondToThreadDialog = async (threadId: string | null, response: Record<string, any>) => {
+    if (!threadId) return false;
+    try {
+      const accepted = await window.piDesktop?.sendExtensionUIResponse(threadId, response);
+      if (!accepted) showToast('这条提问或确认已失效');
+    } catch {
+      showToast('提交失败，请重试');
+      return false;
+    }
+    setRuntimes((prev) => {
+      const cur = prev[threadId] ?? createEmptyRuntimeData();
+      return {
+        ...prev,
+        [threadId]: { ...cur, pendingDialogs: cur.pendingDialogs.filter((dialog) => dialog.id !== response.id) },
+      };
+    });
+    return true;
+  };
+
   const handleRespondExtensionUI = async (response: Record<string, any>) => {
     if (activeCodeReviewFlow && activeCodeReviewFlow.request.id === response.id) {
       const flow = activeCodeReviewFlow;
@@ -2930,22 +3008,7 @@ export const App: React.FC = () => {
       void handleStartCodeReview(flow, target);
       return true;
     }
-    if (!activeThreadId) return false;
-    try {
-      const accepted = await window.piDesktop?.sendExtensionUIResponse(activeThreadId, response);
-      if (!accepted) showToast('这条提问或确认已失效');
-    } catch {
-      showToast('提交失败，请重试');
-      return false;
-    }
-    setRuntimes((prev) => {
-      const cur = prev[activeThreadId] ?? createEmptyRuntimeData();
-      return {
-        ...prev,
-        [activeThreadId]: { ...cur, pendingDialogs: cur.pendingDialogs.filter((dialog) => dialog.id !== response.id) },
-      };
-    });
-    return true;
+    return respondToThreadDialog(activeThreadId, response);
   };
 
   const handleRunAutomation = async (item: AutomationItem) => {
@@ -3047,13 +3110,14 @@ export const App: React.FC = () => {
         onAddProject={handleOpenCreateProjectModal}
         onOpenSkills={openPlugins}
         onOpenSettings={() => openSettingsAt('account')}
-        onToggleRightPanel={() =>
+        onToggleRightPanel={() => {
+          if (sideChat) { setSideChat(null); return; }
           setRightPanelOpen((v) => {
             if (!v) setRightPanelTab('newtab');
             else setRightPanelExpanded(false);
             return !v;
-          })
-        }
+          });
+        }}
       />
 
       <div className="workspace-body">
@@ -3071,6 +3135,7 @@ export const App: React.FC = () => {
           rightPanelOpen={rightPanelOpen}
           rightPanelTab={rightPanelTab}
           onOpenRightTab={(tab) => {
+            setSideChat(null);
             setRightPanelTab(tab);
             setRightPanelOpen(true);
           }}
@@ -3284,7 +3349,7 @@ export const App: React.FC = () => {
             />
           ) : (
             <>
-              {!(rightPanelOpen && rightPanelExpanded) && (
+              {!(rightPanelOpen && rightPanelExpanded && !sideChat) && (
                 <ChatView
                   project={activeProject}
                   thread={activeThread}
@@ -3315,7 +3380,7 @@ export const App: React.FC = () => {
                   status={currentStatus}
                   turnReviews={turnReviews}
                   gitReviewFiles={gitState?.files ?? EMPTY_GIT_FILES}
-                  rightPanelOpen={rightPanelOpen}
+                  rightPanelOpen={rightPanelOpen || Boolean(sideChat)}
                   enabledSkillsCount={enabledSkillsCount}
                   agentTeamEnabled={Boolean(store?.settings.agentTeamEnabled)}
                   queuedMessageMode={store?.settings.queuedMessageMode ?? 'steer'}
@@ -3369,6 +3434,10 @@ export const App: React.FC = () => {
                     }
                   }}
                   onToggleRightPanel={(tab) => {
+                    if (sideChat) {
+                      setSideChat(null);
+                      if (!tab) return;
+                    }
                     if (tab) {
                       if (tab === 'changes') {
                         setReviewSelection(null);
@@ -3386,6 +3455,7 @@ export const App: React.FC = () => {
                     }
                   }}
                   onOpenChangedFileDiff={(filePath, recordId) => {
+                    setSideChat(null);
                     setReviewSelection(recordId && activeThreadId ? { threadId: activeThreadId, recordId } : null);
                     setReviewSource(recordId ? 'turn' : 'git');
                     setSelectedDiffFile(filePath);
@@ -3407,10 +3477,9 @@ export const App: React.FC = () => {
                   onRequestUndoMessage={handleRequestUndoMessage}
                   composerFocusSignal={composerFocusSignal}
                   onRespondExtensionUI={handleRespondExtensionUI}
-                  onCopyText={(text) => {
-                    navigator.clipboard?.writeText(text).catch(() => {});
-                    showToast('已复制到剪贴板');
-                  }}
+                  onCopyText={copyChatText}
+                  onAddQuote={addQuoteToChat}
+                  onAskAboutQuote={openSideChat}
                   onOpenSkills={() => openSettingsAt('skills')}
                   rules={store?.rules ?? []}
                   managedSkills={store?.skills ?? []}
@@ -3432,7 +3501,7 @@ export const App: React.FC = () => {
                 />
               )}
 
-              {rightPanelOpen && !rightPanelExpanded && (
+              {(sideChat || (rightPanelOpen && !rightPanelExpanded)) && (
                 <div
                   className={`pane-resizer ${resizingPane === 'right' ? 'dragging' : ''}`}
                   style={{ margin: '0 -4px' }}
@@ -3447,10 +3516,24 @@ export const App: React.FC = () => {
 
               <RightPanel
                 ref={rightPanelRef}
-                open={rightPanelOpen}
+                open={rightPanelOpen || Boolean(sideChat)}
                 width={rightPanelWidth}
                 isResizing={resizingPane === 'right'}
-                expanded={rightPanelExpanded}
+                expanded={rightPanelExpanded && !sideChat}
+                sideChat={sideChat && <SideChat
+                  key={sideChat.id}
+                  quote={sideChat.quote}
+                  runtime={sideChat.threadId ? runtimes[sideChat.threadId] : undefined}
+                  onSend={(question) => sendSideChat(sideChat, question)}
+                  onAbort={() => void abortThread(sideChat.threadId ?? null)}
+                  onRespond={(response) => respondToThreadDialog(sideChat.threadId ?? null, response)}
+                  onCopy={copyChatText}
+                  onClose={() => setSideChat(null)}
+                  onOpenChat={sideChat.threadId ? () => {
+                    selectThread(sideChat.threadId!);
+                    setSideChat(null);
+                  } : undefined}
+                />}
                 onToggleExpand={() => setRightPanelExpanded((v) => !v)}
                 activeTab={rightPanelTab}
                 onChangeTab={setRightPanelTab}

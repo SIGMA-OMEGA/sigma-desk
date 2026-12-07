@@ -18,6 +18,7 @@ import {
 import { CompactionNotice, MessageItem } from './MessageItem';
 import { Composer } from './Composer';
 import { ChangedFilesCard } from './ChangedFilesCard';
+import { ChatTextActions } from './ChatTextActions';
 import { CodexTooltip } from './CodexTooltip';
 import { OverlayScrollbar } from './OverlayScrollbar';
 import { PanelToggleIcon } from './PanelToggleIcon';
@@ -117,6 +118,8 @@ interface ChatViewProps {
   composerFocusSignal?: number;
   onRespondExtensionUI: (response: Record<string, any>) => Promise<boolean>;
   onCopyText: (text: string) => void;
+  onAddQuote: (text: string) => void;
+  onAskAboutQuote: (text: string) => void;
   onOpenSkills: () => void;
   rules?: ManagedRule[];
   managedSkills?: ManagedSkill[];
@@ -190,6 +193,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   composerFocusSignal = 0,
   onRespondExtensionUI,
   onCopyText,
+  onAddQuote,
+  onAskAboutQuote,
   onOpenSkills,
   rules = [],
   managedSkills = [],
@@ -676,7 +681,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
           onScroll={handleTimelineScroll}
           onWheel={handleTimelineWheel}
         >
-        <div className="chat-timeline-inner">
+        <ChatTextActions key={thread.id} className="chat-timeline-inner" onCopy={onCopyText}
+          onAdd={onAddQuote} onAsk={onAskAboutQuote}>
           {runtime.messages.length > 0 ? (
             (() => {
               let userOrd = -1;
@@ -792,7 +798,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             !runtime.messages.some((m) => m.role === 'assistant') && (
               <ChangedFilesCard key={thread.id} files={gitReviewFiles} source="git" onReview={onOpenChangedFileDiff} />
             )}
-        </div>
+        </ChatTextActions>
         </div>
         <OverlayScrollbar scrollRef={timelineRef} contentKey={thread.id} />
         {showScrollDown && (

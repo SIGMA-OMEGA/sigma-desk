@@ -27,6 +27,7 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import { ExtensionUIDialog } from './ExtensionUIDialog';
+import { useVoiceModelInstall } from './useVoiceModelInstall';
 import { BrowserTargetPicker } from './BrowserTargetPicker';
 import type { BrowserTabInfo } from '../../electron/browser-protocol';
 import { ApprovalModePicker } from './ApprovalModePicker';
@@ -266,7 +267,9 @@ export const Composer: React.FC<ComposerProps> = ({
   const [voiceConversationActive, setVoiceConversationActive] = useState(false);
   const [voiceBars, setVoiceBars] = useState<[number, number, number]>([0.35, 0.7, 0.45]);
   const [isSpeakingTts, setIsSpeakingTts] = useState(false);
-  const [hasLocalParaformer, setHasLocalParaformer] = useState(true);
+  const [hasLocalParaformer, setHasLocalParaformer] = useState<boolean | null>(null);
+  const voiceModel = useVoiceModelInstall();
+  const voiceModelReady = hasLocalParaformer || voiceModel.installed;
   const [localParaformerLabel, setLocalParaformerLabel] = useState('本地离线 Paraformer-zh（实时流式 · 自动标点）');
 
   // Voice settings quick-form drafts
@@ -807,8 +810,13 @@ export const Composer: React.FC<ComposerProps> = ({
 
     if (!useLocalStream && !caps?.hasSttApi) {
       voiceRecordingActiveRef.current = false;
+      setVoiceConversationActive(false);
       setOpenMenu('voice');
-      onNotifyRef.current?.('请先配置语音转写 API，或切换为内置「本地离线模型」');
+      if (caps?.activeEngine === 'local-paraformer' && !caps.hasLocalParaformer) {
+        if (await voiceModel.install()) onNotifyRef.current?.('离线模型已就绪，再点一次麦克风即可使用。');
+      } else {
+        onNotifyRef.current?.('请先配置语音转写 API，或安装本地离线模型。');
+      }
       return;
     }
 
@@ -2752,14 +2760,18 @@ export const Composer: React.FC<ComposerProps> = ({
 
                   {sttEngineDraft === 'local-paraformer' && (
                     <div className="voice-winrt-box">
-                      <div style={{ fontSize: 12, fontWeight: 600, color: '#1e293b' }}>
-                        {hasLocalParaformer ? localParaformerLabel : '本地离线 Paraformer-zh（未检测到模型）'}
+                      <div style={{ fontSize: 12, fontWeight: 600 }}>
+                        {voiceModelReady ? localParaformerLabel : '本地离线 Paraformer-zh'}
                       </div>
-                      <div style={{ fontSize: 11.4, color: '#475569', lineHeight: 1.45, marginTop: 3 }}>
-                        {hasLocalParaformer
-                          ? '默认引擎：内置 sherpa-onnx + Paraformer-zh INT8 + Silero VAD + CT-Transformer 自动标点，完全离线运行、免 API Key，边说边实时出字。'
-                          : '未在 vendor/voice-runtime 检测到 Paraformer 模型文件，可切换上方「语音转写 API」。'}
+                      <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.45, marginTop: 3 }}>
+                        {voiceModelReady ? '离线模型已就绪' : hasLocalParaformer === false ? '安装后可离线转写，无需 API Key。' : '正在检查本地模型…'}
                       </div>
+                      {hasLocalParaformer === false && !voiceModelReady && (
+                        <button className="btn voice-model-install-button" type="button" disabled={voiceModel.busy} onClick={() => void voiceModel.install()}>
+                          {voiceModel.label}
+                        </button>
+                      )}
+                      {voiceModel.error && !voiceModelReady && <p className="voice-model-error" role="alert">{voiceModel.error}</p>}
                     </div>
                   )}
 

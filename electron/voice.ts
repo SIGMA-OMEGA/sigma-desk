@@ -189,6 +189,7 @@ export function resolveLocalParaformerRuntime(): LocalParaformerRuntimeInfo | nu
   const configuredRuntime = process.env.PI_VOICE_RUNTIME_DIR?.trim();
   if (configuredRuntime) candidates.push(path.resolve(configuredRuntime));
   try {
+    candidates.push(path.join(app.getPath('userData'), 'voice-runtime'));
     candidates.push(path.join(app.getAppPath(), 'vendor', 'voice-runtime'));
   } catch {
     // app may not be initialized in standalone test scripts
@@ -242,13 +243,12 @@ function resolveNodeExecutableForAsr(runtimeDir: string): string {
   const candidates = [
     path.join(runtimeDir, 'node.exe'),
     process.env.NODE?.trim() || '',
-    'node',
   ];
   for (const c of candidates) {
     if (!c) continue;
-    if (c === 'node' || fs.existsSync(c)) return c;
+    if (fs.existsSync(c)) return c;
   }
-  return 'node';
+  return process.execPath;
 }
 
 interface PendingAsrRequest {
@@ -295,6 +295,7 @@ function ensureLocalAsrWorker(): { proc: ChildProcessWithoutNullStreams; runtime
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
+      ...(nodeBin === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
       PI_VOICE_RUNTIME_DIR: runtime.runtimeDir,
       PI_VOICE_IDLE_MS: '600000',
     },

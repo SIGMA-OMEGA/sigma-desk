@@ -21,6 +21,7 @@ import {
 } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import { AppUpdates } from './app-updates';
+import { installVoiceRuntime, voiceRuntimeRelease, type VoiceModelProgress } from './voice-runtime-installer';
 import { localImagePath, stageImageFile, type ImageFileSource } from './image-files';
 import {
   cancelMediaGeneration,
@@ -1985,6 +1986,52 @@ function registerIpcHandlers(): void {
 
   // Voice STT: Local Offline Paraformer Live Stream & Custom Whisper/SenseVoice API
   ipcMain.handle('voice:capabilities', () => getVoiceCapabilities(store));
+  let voiceInstallation: Promise<{ ok: boolean; cancelled?: boolean; error?: string }> | null = null;
+  ipcMain.handle('voice:install-local', (event) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) return { ok: false };
+    if (getVoiceCapabilities(store).hasLocalParaformer) return { ok: true };
+    if (voiceInstallation) return voiceInstallation;
+    const window = mainWindow;
+    const report = (progress: VoiceModelProgress) => {
+      if (!window.isDestroyed()) window.webContents.send('voice:model-progress', progress);
+    };
+    voiceInstallation = (async () => {
+      const previewArchive = path.join(app.getAppPath(), 'release', voiceRuntimeRelease.asset);
+      const previewAvailable = !app.isPackaged && fs.existsSync(previewArchive);
+      const sizeMB = Math.round(voiceRuntimeRelease.size / 1_000_000);
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'question',
+        message: '安装 Paraformer-zh 离线语音模型？',
+        detail: previewAvailable
+          ? `将使用项目里已经准备好的模型包（约 ${sizeMB} MB）。安装后可离线转写。`
+          : `安装包约 ${sizeMB} MB，安装后可离线转写。你可以从 Sigma Desk 的 GitHub 发布页下载，或选择已有的本地安装包。`,
+        buttons: ['稍后', previewAvailable ? '安装本地模型包' : '下载并安装', '选择本地安装包'],
+        defaultId: 1,
+        cancelId: 0,
+        noLink: true,
+      });
+      if (response === 0) return { ok: false, cancelled: true };
+      let localArchive = previewAvailable ? previewArchive : undefined;
+      if (response === 2) {
+        const picked = await dialog.showOpenDialog(window, {
+          title: '选择 Sigma Desk 离线模型安装包',
+          properties: ['openFile'],
+          filters: [{ name: '离线模型压缩包', extensions: ['gz'] }],
+        });
+        if (picked.canceled || !picked.filePaths[0]) return { ok: false, cancelled: true };
+        localArchive = picked.filePaths[0];
+      }
+      report({ phase: 'download', percent: 0 });
+      await installVoiceRuntime(app.getPath('userData'), report, (url, options) => net.fetch(url, options), localArchive);
+      report({ phase: 'complete' });
+      return { ok: true };
+    })().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }))
+      .finally(() => {
+        voiceInstallation = null;
+        report({ phase: 'idle' });
+      });
+    return voiceInstallation;
+  });
   ipcMain.handle('voice:warmup-local', async () => warmupLocalParaformer());
   ipcMain.handle('voice:transcribe', async (_, input) => {
     return transcribeAudioBuffer(store, input ?? { audioBase64: '' });

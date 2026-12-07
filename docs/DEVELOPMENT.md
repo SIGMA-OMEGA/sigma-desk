@@ -5,6 +5,7 @@
 - Sigma Desk 由 Electron 主进程和 React 渲染进程组成。主进程及 CLI 适配器位于 `electron/`，渲染界面位于 `src/`。渲染进程通过 `electron/preload.ts` 暴露的 `window.piDesktop` 访问主进程能力。
 - 开发时使用 `npm run dev`。`启动.bat` 优先加载已有的 `dist/` 和 `dist-electron/`。`npm run dist:win` 生成带图标和快捷方式的 Windows x64 安装包。安装版保留外部 CLI 可读的扩展文件，并从用户自己的配置目录读取账户和凭证。应用启用单实例锁与系统托盘（`electron/main.ts`）：点击窗口关闭默认隐藏至系统托盘保持后台桥接与会话运行，单击/双击托盘图标或再次启动应用可恢复窗口，右键托盘菜单可彻底退出。
 - 应用内更新仅在 Windows x64 安装版启用，使用 `electron-builder.yml` 配置的公开 GitHub Releases。下载和重启安装分别由用户确认，退出应用时不会自动安装。保持应用 ID 和用户数据目录兼容，以支持覆盖升级。
+- Windows x64 的 Paraformer-zh 离线语音模型按需安装到 `<userData>/voice-runtime`。模型资产独立发布，安装前由用户确认，验证 SHA-256 后解压；应用升级沿用用户数据目录。
 - 对话由 `src/App.tsx` 汇总 CLI 事件和历史会话记录。会话及应用设置保存在 Electron 用户数据目录，渲染层改动应兼容既有记录。Codex 与 Antigravity 写入本地 `.jsonl` 会话时均补齐 `usage.totalTokens` 与 `usage.cost`，且 `electron/pi-rpc.ts` 启动前会自动修复历史跨 CLI 会话中缺失 `usage` 的助手消息，避免切换回 Pi 时报 `reading 'totalTokens'`。
 - Pi CLI 会以 `--no-skills` 启动。由 Sigma Desk 管理并启用的 Skill 通过显式参数传入。
 - Pi 核心扩展与目标步骤卡（`electron/pi-desk-core-extension.mjs`、`electron/desk-bridge.ts`、`src/components/MessageItem.tsx`）：Pi 会话默认加载 `pi-desk-core-extension.mjs`（除非关闭扩展），提供原生 `update_steps` 任务步骤规划工具以及本地认证桥接工具（`sigma_discover_skills`、`sigma_save_skill`、`sigma_set_skill_scope`、`sigma_import_skill`、`sigma_save_rule`、`sigma_memory_read`、`sigma_memory_write`、`sigma_session_search`、`sigma_manage_conversations`、`sigma_save_automation`），工具落盘后通过 `store:changed` 实时刷新界面。聊天步骤卡仅渲染真实结构化目标步骤（`update_steps` / Codex `update_plan` / Claude `TodoWrite` / ACP `plan_update`），不再把底层 Shell 命令流水冒充为目标步骤。
@@ -107,6 +108,8 @@ npm run dist:win
 
 ## 聊天运行日志与变更审阅
 
+- `src/components/ChatTextActions.tsx` 在聊天时间线处理文字选择和右键菜单。选区可复制、搜索或作为引用加入当前草稿。`src/components/SideChat.tsx` 在右侧显示独立问答，首次发送才创建只读独立对话并复用当前智能体。取消侧边草稿时，主对话草稿保持可用。图片仍由原有图片菜单处理。
+
 - 步骤动画跟随该条助手消息的 `isStreaming`。中止、结束或重新打开历史会话后，仍标记为 `in_progress` 的步骤显示静态暂停图标和「未完成」。原始步骤状态与已完成计数继续保留。
 
 - `src/components/MessageItem.tsx`：运行中默认展开日志外层，显示过程说明和独立折叠的操作摘要；点摘要查看单项工具，再点该项查看参数、输出。长思考默认仅预览一行，可单独展开；「思考中 / 用时」控制日志外层，回复结束后自动收起。「N/M 步骤」独立控制任务步骤卡的展开/收起；运行中且日志展开时，步骤卡跟随显示在实时运行日志下方（随进度向下移动，不被顶出视口），折叠日志或运行结束后步骤卡回到顶部位于日志与正文之上。
@@ -151,6 +154,12 @@ npm run dist:win
   "extensions": []
 }
 ```
+
+## 离线语音模型
+
+- 设置页和聊天麦克风通过 `voice:install-local` 进入同一安装确认。`electron/voice-runtime-installer.ts` 从固定的 GitHub Release 资产下载，或校验用户选中的本地安装包，在临时目录验证大小和 SHA-256 后解压，再放入用户数据目录。取消或失败时可以重试。
+- `electron/voice.ts` 支持 `PI_VOICE_RUNTIME_DIR`、用户数据目录及旧版 `vendor/voice-runtime`。语音子进程可使用应用自带的 Electron Node 运行模式。开发环境如果找到 `release/` 下的模型包，确认框会优先提供本地安装。
+- 具备项目的 `vendor/voice-runtime` 文件后，运行 `node scripts/package-voice-runtime.mjs` 准备 `release/sigma-desk-paraformer-zh-win-x64-v1.tar.gz` 和 `electron/voice-runtime-release.json`。首次发布时把这份压缩包作为 `voice-paraformer-zh-v1` 的独立 Release 附件上传，保留应用安装版为最新稳定版。更新模型内容时同时升级资产名及安装器中的发布标签，保留老版本资产供已安装客户端使用。
 
 ## 生图和生视频模型
 

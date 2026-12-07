@@ -222,6 +222,12 @@ const api = {
 
   // Voice STT: Local Paraformer Live Stream & Custom Whisper/SenseVoice API
   getVoiceCapabilities: () => ipcRenderer.invoke('voice:capabilities'),
+  installLocalVoiceModel: () => ipcRenderer.invoke('voice:install-local'),
+  onLocalVoiceInstallProgress: (cb: (payload: unknown) => void) => {
+    const listener = (_: unknown, payload: unknown) => cb(payload);
+    ipcRenderer.on('voice:model-progress', listener);
+    return () => ipcRenderer.removeListener('voice:model-progress', listener);
+  },
   warmupLocalVoice: () => ipcRenderer.invoke('voice:warmup-local'),
   transcribeAudio: (input: { audioBase64: string; mimeType?: string; language?: string }) =>
     ipcRenderer.invoke('voice:transcribe', input),
