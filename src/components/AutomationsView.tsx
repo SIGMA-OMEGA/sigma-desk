@@ -66,10 +66,10 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
           {editing && (
             <div
               style={{
-                border: '1px solid #bfdbfe',
+                border: '1px solid var(--border-focus)',
                 borderRadius: 13,
                 padding: 16,
-                background: '#fafcff',
+                background: 'var(--bg-elevated)',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 10,
@@ -121,9 +121,9 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
           )}
 
           {automations.length === 0 && !editing ? (
-            <div style={{ padding: '56px 16px', textAlign: 'center', color: '#8b92a1' }}>
+            <div style={{ padding: '56px 16px', textAlign: 'center', color: 'var(--text-muted)' }}>
               <CalendarClock size={28} strokeWidth={1.6} style={{ marginBottom: 10, opacity: 0.6 }} />
-              <div style={{ fontSize: 14, color: '#1a1d24', fontWeight: 600, marginBottom: 4 }}>
+              <div style={{ fontSize: 14, color: 'var(--text-primary)', fontWeight: 600, marginBottom: 4 }}>
                 还没有保存的自动化工作流
               </div>
               <div style={{ fontSize: 12.5 }}>
@@ -137,10 +137,10 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                 <div
                   key={item.id}
                   style={{
-                    border: '1px solid #e8eaef',
+                    border: '1px solid var(--border-card)',
                     borderRadius: 12,
                     padding: '14px 16px',
-                    background: '#ffffff',
+                    background: 'var(--bg-elevated)',
                     display: 'flex',
                     alignItems: 'flex-start',
                     justifyContent: 'space-between',
@@ -161,9 +161,9 @@ export const AutomationsView: React.FC<AutomationsViewProps> = ({
                     <div
                       style={{
                         fontSize: 12,
-                        color: '#8b92a1',
+                        color: 'var(--text-muted)',
                         fontFamily: 'var(--font-mono)',
-                        background: '#f8f9fb',
+                        background: 'var(--bg-subtle)',
                         padding: '7px 10px',
                         borderRadius: 8,
                         whiteSpace: 'pre-wrap',

@@ -31,6 +31,7 @@ import { PluginsView, type ExtensionTab } from './PluginsView';
 import { UsageAnalyticsView } from './UsageAnalyticsView';
 import { MemoryPersonalizationPanel } from './MemoryPersonalizationPanel';
 import { BrowserSettingsPanel } from './BrowserSettingsPanel';
+import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
 import { CliProviderIcon } from './CliProviderIcons';
 import type { CodexSettingsTab } from './SettingsSidebar';
 import { STANDALONE_CONVERSATIONS_PROJECT_ID } from '../types/pi';
@@ -242,6 +243,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [archivedProjectFilter, setArchivedProjectFilter] = useState<string>('all');
   const [archivedOpenMenu, setArchivedOpenMenu] = useState<string | null>(null);
   const [cliEngines, setCliEngines] = useState<CliEngineInfo[]>([]);
+  const [appVersion, setAppVersion] = useState<string>('');
+
+  useEffect(() => {
+    let active = true;
+    window.piDesktop
+      ?.getAppVersion?.()
+      .then((ver) => {
+        if (active && ver) setAppVersion(ver);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!archivedOpenMenu) return;
@@ -572,21 +587,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <InlineEditableRow
                   title="姓名"
-                  description="显示在设置侧边栏与工作区中的名称"
+                  description="显示在设置侧边栏与工作区中的名称（头像徽标自动取首字）"
                   value={settings.userDisplayName}
                   placeholder="Workspace"
-                  onCommit={(v) => patchAndNotify({ userDisplayName: v.trim() || 'Workspace' })}
-                />
-
-                <InlineEditableRow
-                  title="头像缩写"
-                  description="设置侧边栏账户徽标中显示的 1~3 位字符"
-                  value={settings.userInitials}
-                  placeholder="Σ"
-                  maxLength={3}
-                  onCommit={(v) =>
-                    patchAndNotify({ userInitials: (v.trim() || 'Σ').toUpperCase().slice(0, 3) })
-                  }
+                  onCommit={(v) => {
+                    const nextName = v.trim() || 'Workspace';
+                    const autoInitial = Array.from(nextName)[0]?.toUpperCase() || 'Σ';
+                    void patchAndNotify({
+                      userDisplayName: nextName,
+                      userInitials: autoInitial,
+                    });
+                  }}
                 />
 
                 <div className="codex-setting-row">
@@ -796,10 +807,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </button>
                   </div>
                 </div>
+
+                <div className="codex-setting-row">
+                  <div className="codex-setting-meta">
+                    <div className="codex-setting-title">软件版本</div>
+                    <div className="codex-setting-desc">
+                      当前安装的 Sigma Desk 桌面客户端版本
+                    </div>
+                  </div>
+                  <div
+                    className="codex-setting-control"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}
+                  >
+                    <span
+                      className="codex-setting-value"
+                      style={{ fontVariantNumeric: 'tabular-nums' }}
+                    >
+                      {appVersion ? `v${appVersion}` : '—'}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: '4px 10px', fontSize: 12 }}
+                      onClick={() => void window.piDesktop?.checkForUpdates()}
+                    >
+                      检查更新
+                    </button>
+                  </div>
+                </div>
               </div>
             </>
           );
         })()}
+
+        {activeTab === 'appearance' && (
+          <AppearanceSettingsPanel
+            appearance={settings.appearance}
+            onSaveAppearance={(appearance, toast) => patchAndNotify({ appearance }, toast)}
+          />
+        )}
 
         {activeTab === 'usage' && (
           <UsageAnalyticsView
@@ -1330,9 +1376,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           type="button"
                           className={`tab-pill ${active ? 'active' : ''}`}
                           style={{
-                            border: active ? '1px solid #bfdbfe' : '1px solid #e8eaef',
-                            background: active ? '#eff6ff' : '#f8f9fb',
-                            color: active ? '#2563eb' : '#5c6370',
+                            border: active ? '1px solid var(--border-focus)' : '1px solid var(--border-card)',
+                            background: active ? 'var(--accent-blue-soft)' : 'var(--bg-subtle)',
+                            color: active ? 'var(--accent-blue)' : 'var(--text-secondary)',
                           }}
                           onClick={() =>
                             savePiCompactionPatch(
@@ -1399,9 +1445,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           type="button"
                           className={`tab-pill ${active ? 'active' : ''}`}
                           style={{
-                            border: active ? '1px solid #bfdbfe' : '1px solid #e8eaef',
-                            background: active ? '#eff6ff' : '#f8f9fb',
-                            color: active ? '#2563eb' : '#5c6370',
+                            border: active ? '1px solid var(--border-focus)' : '1px solid var(--border-card)',
+                            background: active ? 'var(--accent-blue-soft)' : 'var(--bg-subtle)',
+                            color: active ? 'var(--accent-blue)' : 'var(--text-secondary)',
                           }}
                           onClick={() =>
                             savePiCompactionPatch(
@@ -1582,8 +1628,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             gap: 10,
                             padding: '8px 11px',
                             borderRadius: 9,
-                            background: '#f8fafc',
-                            border: '1px solid #eef0f4',
+                            background: 'var(--bg-subtle)',
+                            border: '1px solid var(--border-hairline)',
                           }}
                         >
                           <div style={{ minWidth: 0 }}>

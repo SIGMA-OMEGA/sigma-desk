@@ -218,16 +218,16 @@ export const ExtensionUIDialog: React.FC<ExtensionUIDialogProps> = ({ request, o
     <div
       style={{
         marginBottom: 10,
-        background: '#ffffff',
-        border: '1px solid #bfdbfe',
+        background: 'var(--bg-elevated)',
+        border: '1px solid var(--border-focus)',
         borderRadius: 13,
         padding: '12px 14px',
-        boxShadow: '0 4px 16px rgba(37, 99, 235, 0.08)',
+        boxShadow: 'var(--shadow-popover)',
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
-        <ShieldAlert size={16} color="#2563eb" />
-        <span style={{ fontWeight: 600, fontSize: 13.5, color: '#1a1d24' }}>
+        <ShieldAlert size={16} color="var(--accent-blue)" />
+        <span style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text-primary)' }}>
           {request.title || '需要你的确认'}
         </span>
       </div>
@@ -236,12 +236,12 @@ export const ExtensionUIDialog: React.FC<ExtensionUIDialogProps> = ({ request, o
         <div
           style={{
             fontSize: 12.6,
-            color: '#4b5563',
+            color: 'var(--text-secondary)',
             marginBottom: 10,
             whiteSpace: 'pre-wrap',
             lineHeight: 1.55,
-            background: '#f8fafc',
-            border: '1px solid #eef0f4',
+            background: 'var(--bg-subtle)',
+            border: '1px solid var(--border-hairline)',
             borderRadius: 8,
             padding: '8px 10px',
             maxHeight: 180,

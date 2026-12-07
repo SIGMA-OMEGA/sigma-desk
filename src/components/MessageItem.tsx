@@ -1278,9 +1278,9 @@ export const MessageItem: React.FC<MessageItemProps> = ({
               style={{
                 borderRadius: 12,
                 overflow: 'hidden',
-                border: '1px solid #e5e7eb',
-                background: '#ffffff',
-                boxShadow: '0 2px 10px rgba(15, 23, 42, 0.06)',
+                border: '1px solid var(--border-card)',
+                background: 'var(--bg-elevated)',
+                boxShadow: 'var(--shadow-canvas)',
               }}
             >
               <video
@@ -1298,9 +1298,9 @@ export const MessageItem: React.FC<MessageItemProps> = ({
                   gap: 8,
                   padding: '7px 10px',
                   fontSize: 12,
-                  color: '#4b5563',
-                  background: '#f8fafc',
-                  borderTop: '1px solid #e5e7eb',
+                  color: 'var(--text-secondary)',
+                  background: 'var(--bg-subtle)',
+                  borderTop: '1px solid var(--border-hairline)',
                 }}
               >
                 <span

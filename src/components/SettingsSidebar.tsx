@@ -8,6 +8,7 @@ import {
   Users,
   SlidersHorizontal,
   Palette,
+  Sun,
   Globe,
   Keyboard,
   Download,
@@ -21,6 +22,7 @@ export type CodexSettingsTab =
   | 'account'
   | 'usage'
   | 'general'
+  | 'appearance'
   | 'agent-team'
   | 'skills'
   | 'config'
@@ -94,8 +96,14 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
         {
           id: 'general',
           label: '常规',
-          keywords: '常规 默认 权限 自动压缩 重试',
+          keywords: '常规 默认 权限 自动压缩 重试 输入框 排队 发送 语音',
           icon: Settings,
+        },
+        {
+          id: 'appearance',
+          label: '外观',
+          keywords: '外观 主题 深色 浅色 对比度 字体 字号 配色 背景 强调色 对话宽度 屏幕阅读器 appearance theme dark light font',
+          icon: Sun,
         },
         {
           id: 'agent-team',

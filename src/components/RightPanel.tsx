@@ -1030,8 +1030,8 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
                 margin: 0,
                 padding: 12,
                 borderRadius: 10,
-                border: '1px solid #e5e7ec',
-                background: '#fafbfc',
+                border: '1px solid var(--border-card)',
+                background: 'var(--bg-subtle)',
                 fontFamily: 'var(--font-mono)',
                 fontSize: 11.8,
                 lineHeight: 1.55,
@@ -1112,7 +1112,7 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
                       className={`thread-row ${selectedDiffFile === null ? 'active' : ''}`}
                       style={{
                         border: 'none',
-                        background: selectedDiffFile === null ? '#e6e8ee' : 'transparent',
+                        background: selectedDiffFile === null ? 'var(--bg-active)' : 'transparent',
                         textAlign: 'left',
                       }}
                       onClick={() => onSelectDiffFile(null)}
@@ -1125,7 +1125,7 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
                         className={`thread-row ${selectedDiffFile === f.path ? 'active' : ''}`}
                         style={{
                           border: 'none',
-                          background: selectedDiffFile === f.path ? '#e6e8ee' : 'transparent',
+                          background: selectedDiffFile === f.path ? 'var(--bg-active)' : 'transparent',
                           textAlign: 'left',
                         }}
                         onClick={() => onSelectDiffFile(f.path)}
@@ -1165,9 +1165,9 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
                   return (
                     <div
                       style={{
-                        border: '1px solid #e5e7ec',
+                        border: '1px solid var(--border-card)',
                         borderRadius: 10,
-                        background: '#ffffff',
+                        background: 'var(--bg-elevated)',
                         overflowX: 'auto',
                         padding: '8px 0',
                       }}
@@ -1227,8 +1227,8 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
                   <div
                     key={fp.entryId}
                     style={{
-                      background: '#ffffff',
-                      border: '1px solid #e5e7ec',
+                      background: 'var(--bg-elevated)',
+                      border: '1px solid var(--border-card)',
                       borderRadius: 10,
                       padding: '9px 11px',
                       display: 'flex',
@@ -1238,13 +1238,13 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
                     }}
                   >
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 11, color: '#8b92a1', marginBottom: 2 }}>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 2 }}>
                         节点 #{idx + 1}
                       </div>
                       <div
                         style={{
                           fontSize: 12.5,
-                          color: '#1a1d24',
+                          color: 'var(--text-primary)',
                           display: '-webkit-box',
                           WebkitLineClamp: 2,
                           WebkitBoxOrient: 'vertical',
@@ -1311,8 +1311,8 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
                       margin: 0,
                       padding: 10,
                       borderRadius: 9,
-                      border: '1px solid #e5e7ec',
-                      background: '#fafbfc',
+                      border: '1px solid var(--border-card)',
+                      background: 'var(--bg-subtle)',
                       fontFamily: 'var(--font-mono)',
                       fontSize: 11.5,
                       whiteSpace: 'pre-wrap',
@@ -1334,11 +1334,11 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
                         margin: 0,
                         padding: 8,
                         borderRadius: 8,
-                        background: '#f3f4f6',
+                        background: 'var(--bg-subtle)',
                         fontFamily: 'var(--font-mono)',
                         fontSize: 11,
                         whiteSpace: 'pre-wrap',
-                        color: '#4b5563',
+                        color: 'var(--text-secondary)',
                       }}
                     >
                       {status.stderrTail.join('\n')}

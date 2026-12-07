@@ -18,6 +18,7 @@ import { nativeSkillInvocation } from './skill-activity';
 import { applyChatPreference, draftThinkingLevels, matchingChatModel, preferredChatEngine, sameChatModel } from './chat-preferences';
 import type { ChatPreference, RecentChatPreferences } from './chat-preferences';
 import { sendPreparedPrompt } from './chat-startup';
+import { applyAppearanceToDocument, normalizeAppearance } from './appearance';
 import type { BrowserTabInfo } from '../electron/browser-protocol';
 import { STANDALONE_CONVERSATIONS_PROJECT_ID } from './types/pi';
 import type {
@@ -729,6 +730,73 @@ export const App: React.FC = () => {
     }
     return set;
   }, [runtimes]);
+
+  const [completedThreadIds, setCompletedThreadIds] = useState<Set<string>>(() => new Set());
+  const prevStreamingThreadIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const prev = prevStreamingThreadIdsRef.current;
+    const currentlyViewingId =
+      activeSection === 'chat' && !isDraftNewChat ? activeThreadId : null;
+    const activeNonArchivedIds = new Set(
+      (store?.threads ?? []).filter((t) => !t.archived).map((t) => t.id)
+    );
+
+    const newlyFinished: string[] = [];
+    for (const tid of prev) {
+      if (streamingThreadIds.has(tid)) continue;
+      if (tid === currentlyViewingId) continue;
+      if (activeNonArchivedIds.size > 0 && !activeNonArchivedIds.has(tid)) continue;
+      const rt = runtimes[tid];
+      const hasAssistantOutput = Boolean(
+        rt?.messages.some((m) => m.role === 'assistant')
+      );
+      if (hasAssistantOutput) {
+        newlyFinished.push(tid);
+      }
+    }
+    prevStreamingThreadIdsRef.current = new Set(streamingThreadIds);
+
+    setCompletedThreadIds((cur) => {
+      let changed = false;
+      const next = new Set(cur);
+
+      for (const tid of newlyFinished) {
+        if (!next.has(tid)) {
+          next.add(tid);
+          changed = true;
+        }
+      }
+      for (const tid of streamingThreadIds) {
+        if (next.delete(tid)) changed = true;
+      }
+      if (currentlyViewingId && next.delete(currentlyViewingId)) {
+        changed = true;
+      }
+      if (activeNonArchivedIds.size > 0) {
+        for (const tid of Array.from(next)) {
+          if (!activeNonArchivedIds.has(tid)) {
+            next.delete(tid);
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : cur;
+    });
+  }, [streamingThreadIds, activeThreadId, activeSection, isDraftNewChat, runtimes, store?.threads]);
+
+  useEffect(() => {
+    const appearance = store?.settings.appearance;
+    applyAppearanceToDocument(appearance);
+    const mq =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+    if (!mq || (appearance?.theme && appearance.theme !== 'system')) return;
+    const onSchemeChange = () => applyAppearanceToDocument(appearance);
+    mq.addEventListener?.('change', onSchemeChange);
+    return () => mq.removeEventListener?.('change', onSchemeChange);
+  }, [store?.settings.appearance]);
 
   const gitState =
     reviewProject?.gitEnabled &&
@@ -3019,7 +3087,10 @@ export const App: React.FC = () => {
             searchQuery={settingsSearch}
             onSearchChange={setSettingsSearch}
             userDisplayName={store?.settings.userDisplayName ?? 'Workspace'}
-            userInitials={store?.settings.userInitials ?? 'PI'}
+            userInitials={
+              Array.from((store?.settings.userDisplayName ?? 'Workspace').trim())[0]?.toUpperCase() ||
+              'Σ'
+            }
             enabledSkillsCount={enabledSkillsCount}
             archivedThreadsCount={store?.threads.filter((t) => Boolean(t.archived)).length ?? 0}
             agentTeamEnabled={Boolean(store?.settings.agentTeamEnabled)}
@@ -3052,6 +3123,7 @@ export const App: React.FC = () => {
             draftProjectId={draftProjectId}
             activeSection={activeSection}
             streamingThreadIds={streamingThreadIds}
+            completedThreadIds={completedThreadIds}
             enabledPluginCount={enabledPluginCount}
             renameRequest={renameRequest}
             searchRequested={sidebarSearchRequested}
@@ -3248,6 +3320,7 @@ export const App: React.FC = () => {
                   agentTeamEnabled={Boolean(store?.settings.agentTeamEnabled)}
                   queuedMessageMode={store?.settings.queuedMessageMode ?? 'steer'}
                   sendMessageShortcut={store?.settings.sendMessageShortcut ?? 'enter'}
+                  conversationSteps={normalizeAppearance(store?.settings.appearance).conversationSteps}
                   onToggleAgentTeam={async (enabled) => {
                     setStore((prev) =>
                       prev

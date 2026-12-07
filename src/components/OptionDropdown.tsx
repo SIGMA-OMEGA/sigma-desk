@@ -5,6 +5,10 @@ export interface OptionDropdownItem<T extends string = string> {
   value: T;
   label: string;
   description?: string;
+  swatch?: {
+    background: string;
+    accent: string;
+  };
 }
 
 interface OptionDropdownProps<T extends string = string> {
@@ -17,8 +21,8 @@ interface OptionDropdownProps<T extends string = string> {
 }
 
 /**
- * Antigravity-style floating pill dropdown with generous gap, rounded card,
- * title + subtitle rows, and right-aligned checkmark on the active item.
+ * Antigravity-style floating pill dropdown with theme-aware surfaces,
+ * optional color swatch preview, title + subtitle rows, and right-aligned checkmark.
  */
 export function OptionDropdown<T extends string = string>({
   value,
@@ -50,6 +54,24 @@ export function OptionDropdown<T extends string = string>({
     };
   }, [open]);
 
+  const renderSwatch = (swatch?: { background: string; accent: string }, size = 14) => {
+    if (!swatch) return null;
+    return (
+      <span
+        aria-hidden="true"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: 999,
+          flexShrink: 0,
+          background: `linear-gradient(135deg, ${swatch.background} 55%, ${swatch.accent} 55%)`,
+          border: '1px solid var(--border-card)',
+          boxShadow: 'inset 0 0 0 1px rgba(255, 255, 255, 0.22)',
+        }}
+      />
+    );
+  };
+
   return (
     <div
       ref={rootRef}
@@ -57,6 +79,7 @@ export function OptionDropdown<T extends string = string>({
     >
       <button
         type="button"
+        className="option-dropdown-trigger"
         aria-label={ariaLabel}
         aria-expanded={open}
         aria-haspopup="listbox"
@@ -65,25 +88,29 @@ export function OptionDropdown<T extends string = string>({
           display: 'inline-flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          gap: 10,
+          gap: 9,
           minWidth: 112,
-          padding: '6px 12px 6px 14px',
+          padding: '6px 12px 6px 13px',
           borderRadius: 999,
-          border: open ? '1px solid #cbd5e1' : '1px solid transparent',
-          background: open ? '#e9ecef' : '#f1f3f5',
-          color: '#1e293b',
+          border: open ? '1px solid var(--border-focus)' : '1px solid var(--border-hairline)',
+          background: open ? 'var(--bg-hover)' : 'var(--bg-subtle)',
+          color: 'var(--text-primary)',
+          fontFamily: 'inherit',
           fontSize: 13,
           fontWeight: 500,
           cursor: 'pointer',
           transition: 'background 0.14s ease, border-color 0.14s ease',
         }}
       >
-        <span>{selected?.label ?? value}</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+          {renderSwatch(selected?.swatch, 13)}
+          <span>{selected?.label ?? value}</span>
+        </span>
         <ChevronDown
           size={14}
           strokeWidth={1.9}
           style={{
-            color: '#64748b',
+            color: 'var(--text-muted)',
             transform: open ? 'rotate(180deg)' : 'rotate(0deg)',
             transition: 'transform 0.15s ease',
             flexShrink: 0,
@@ -94,17 +121,20 @@ export function OptionDropdown<T extends string = string>({
       {open && (
         <div
           role="listbox"
+          className="option-dropdown-menu"
           style={{
             position: 'absolute',
             top: 'calc(100% + 8px)',
             [align === 'right' ? 'right' : 'left']: 0,
             minWidth: minMenuWidth,
             maxWidth: 320,
+            maxHeight: 360,
+            overflowY: 'auto',
             padding: 6,
             borderRadius: 14,
-            background: '#ffffff',
-            border: '1px solid #e5e7eb',
-            boxShadow: '0 14px 36px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.05)',
+            background: 'var(--bg-elevated, var(--bg-canvas))',
+            border: '1px solid var(--border-card)',
+            boxShadow: 'var(--shadow-popover)',
             zIndex: 60,
             display: 'flex',
             flexDirection: 'column',
@@ -132,30 +162,50 @@ export function OptionDropdown<T extends string = string>({
                   padding: '9px 12px',
                   borderRadius: 10,
                   border: 'none',
-                  background: active ? '#f1f3f5' : 'transparent',
+                  background: active ? 'var(--bg-active)' : 'transparent',
                   textAlign: 'left',
+                  fontFamily: 'inherit',
                   cursor: 'pointer',
                   transition: 'background 0.12s ease',
                 }}
                 onMouseEnter={(e) => {
-                  if (!active) e.currentTarget.style.background = '#f8fafc';
+                  if (!active) e.currentTarget.style.background = 'var(--bg-hover)';
                 }}
                 onMouseLeave={(e) => {
-                  e.currentTarget.style.background = active ? '#f1f3f5' : 'transparent';
+                  e.currentTarget.style.background = active ? 'var(--bg-active)' : 'transparent';
                 }}
               >
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                  <span style={{ fontSize: 13.5, fontWeight: active ? 600 : 500, color: '#0f172a' }}>
-                    {opt.label}
-                  </span>
-                  {opt.description && (
-                    <span style={{ fontSize: 12, color: '#64748b', lineHeight: 1.4 }}>
-                      {opt.description}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  {renderSwatch(opt.swatch, 15)}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                    <span
+                      style={{
+                        fontSize: 13.5,
+                        fontWeight: active ? 600 : 500,
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      {opt.label}
                     </span>
-                  )}
+                    {opt.description && (
+                      <span
+                        style={{
+                          fontSize: 12,
+                          color: 'var(--text-muted)',
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        {opt.description}
+                      </span>
+                    )}
+                  </div>
                 </div>
                 {active && (
-                  <Check size={15} strokeWidth={2.2} style={{ color: '#0f172a', flexShrink: 0 }} />
+                  <Check
+                    size={15}
+                    strokeWidth={2.2}
+                    style={{ color: 'var(--text-primary)', flexShrink: 0 }}
+                  />
                 )}
               </button>
             );

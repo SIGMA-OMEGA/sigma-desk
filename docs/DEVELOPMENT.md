@@ -11,6 +11,7 @@
 - 自动学习与长期记忆系统（`electron/memory-manager.ts`、`src/components/MemoryPersonalizationPanel.tsx`、`src/components/OptionDropdown.tsx`）：参考 Hermes-Agent（`USER.md` + `MEMORY.md` + 跨会话检索）与 Codex（两阶段记忆提炼与脱敏、工具聊天开关、个性化设置），在 `<userData>/pi-desk/memory/` 维护跨 CLI 唯一真相源并同步生成 `USER.md` / `MEMORY.md` / `memory_summary.md`，统一注入 Pi 与全部外部 CLI，支持一键导入同步 `~/.codex/memories`、`AGENTS.md`、`~/.claude/CLAUDE.md`；「设置 → 个性化」使用浮动卡片下拉（`OptionDropdown`）与标准开关管理记忆与回复风格。
 - 对话提问卡（`electron/user-question.ts`、`src/components/ExtensionUIDialog.tsx`）：Pi 与 Codex 在聊天输入框上方逐题显示选项。点选或跳过后直接进入下一题，最后一题自动发回原会话和请求 ID。结束、取消或断连时清理待回答状态。
 - 浏览器代理与链接打开方式分别配置。Desk 使用自带扩展连接 Chrome / Edge 现有标签页，或经 Electron CDP 控制右侧内置网页。会话必须选择具体标签页，连接失效时重新选择。第三方 MCP 配置按各自清单处理。
+- 外观设置与账户信息（`src/appearance.ts`、`src/components/AppearanceSettingsPanel.tsx`、`src/components/OptionDropdown.tsx`、`src/components/SettingsSidebar.tsx`、`src/components/SettingsView.tsx`）：在「设置 → 应用 → 外观」支持配置对话步骤详情（默认/详细）、主题（跟随系统/浅色/深色）、对比度（默认/高对比度）、字体与字号（12–18px）、7 套全中文浅色预设与 7 套全中文深色预设（对照 Antigravity 预设谱系并按 Quiet UI 低饱和护眼与 AAA 高对比标准精修，下拉菜单带双色预览点，并兼容旧版预设 ID 映射与回退）、背景/前景/强调色自定义（含代码预览）、对话宽度（窄屏/默认/宽屏/铺满）及屏幕阅读器模式；配置落盘至 `settings.appearance` 并实时通过 `--bg-canvas / --bg-elevated / --bg-canvas-alpha0 / --bg-subtle / --bg-hover` 等语义 CSS 变量与 `data-theme / data-contrast / data-screen-reader` 全局生效（含底部输入区渐变与浮层/弹窗/设置卡/扩展面板，杜绝切色后出现白块缺色）。「设置 → 账户」不再提供单独的头像缩写项（由姓名首字自动生成），底部展示当前软件版本号（`app:get-version`）并提供「检查更新」入口。
 - 图片上下文防爆满与未配凭证 MCP 防误启（`electron/media-gen.ts`、`electron/pi-rpc.ts`、`electron/plugins-manager.ts`）：生图落盘 `.sigma-media/` 后不再将多 MB 图片 Base64 重复写入 `.jsonl` 助手消息，且 `sanitizeSessionFileForPi` 启动时自动清理既有历史助手消息里的冗余大 Base64；带必填环境变量的 stdio MCP 插件在凭证未填完前不写入 `~/.pi/agent/mcp.json`，并在启动时自动清理失效项，避免误报 `MCP connection closed`。
 - 内置技能库按 6 类提供 19 个可编辑技能，使用 `settings.seededBuiltinSkillIds` 记住已预装项。升级只更新已知默认正文或已识别的旧操作章节，保留启用状态、作用域、自定义内容和已删除项。技能查询只检索，Pi 中需要新增、导入或修改设置时按用户的明确指令执行，未明确时可通过对话卡确认具体操作。
 - Git 由用户按项目启用，已有和新项目默认停用。右键项目选择「启用 Git」可接入已有仓库，初始化新仓库需在确认窗口点「初始化并启用」。停用只关闭 Sigma Desk 的 Git 集成。更换项目目录后需对新目录重新启用。
@@ -18,7 +19,7 @@
 - 用量统计性能与归并修复（`electron/usage-stats.ts`、`src/components/UsageAnalyticsView.tsx`）：引入按会话文件 `mtime/size` 缓存解析结果及前端即时缓存 + 额度查询解耦消除打开卡顿；修复 `resolveCanonicalMediaAttribution` 漏判 `未记录提供商` 并在汇总阶段自动合并同类未归属图片桶（彻底解决 `MiniMax-H3-Image` 等重复分裂问题）。
 - 「插件与技能」支持从左侧功能图标栏（`Blocks` 方块图标）进入独立工作区（左侧为 `ExtensionsSidebar` 自定义导航，包含插件、技能、规则与已安装插件列表），也可在「设置 → 应用 → 插件与技能」中原位管理，不会跳离设置界面。聊天侧栏顶部仅保留「新聊天」，不放置插件入口。
 - 插件市场、已安装插件、技能和规则（Rules）数据保存在 Electron 用户数据目录的 `pi-desk` 下。内置插件市场（`electron/plugin-catalog.ts`）按 Google Workspace、Build with Google、开发与云平台、设计与团队协作提供主流生态厂商插件，安装/启停时自动将关联 MCP 服务同步写入 `~/.pi/agent/mcp.json`（并在详情内配置凭证环境变量）。外部插件和 GitHub 技能下载后默认停用。规则（Rules）分为全局规则与项目规则，启用后自动注入 Pi 与各外部 CLI 上下文。
-- 远程 MCP 与外部 CLI 登录在后台运行并打开系统浏览器；Pi 订阅 OAuth 登录由 `electron/main.ts` 拉起 `electron/pi-oauth-worker.mjs` 直接加载本机 `@earendil-works/pi-coding-agent` 的 `ModelRuntime.login()`（免弹终端），收到授权地址或设备码后通过 `shell.openExternal` 直接跳转浏览器并在 `PiConfigManager.tsx` 呈现进度、设备码与回调码回填，登录写入 `auth.json` 后自动同步状态并重载活跃会话。远程 MCP 状态以 Pi 实际写入的 `mcp-auth.json` 为准，登录完成与重启后均从同一文件读取。Pi 数据目录支持 `PI_CODING_AGENT_DIR`，默认是 `~/.pi/agent`。
+- 远程 MCP 与外部 CLI 登录在后台运行并打开系统浏览器；Pi 订阅 OAuth 登录由 `electron/main.ts` 拉起 `electron/pi-oauth-worker.mjs` 直接加载本机 `@earendil-works/pi-coding-agent` 的 `ModelRuntime.login()`（免弹终端），收到授权地址或设备码后通过 `shell.openExternal` 直接跳转浏览器并在 `PiConfigManager.tsx` 呈现进度、设备码与回调码回填，登录写入 `auth.json` 后自动同步状态并重载活跃会话。外部 CLI 的提供方添加与登录向导（`src/components/AgentProvidersPanel.tsx` 与 `src/index.css`）遵循功能极简与克制美学：无外框水平步骤条、扁平化身份状态头（带原地刷新与连接测试反馈）、复用 `.appearance-segmented` 分段切换官方登录与 API Key，并按未安装 / 未登录 / 已认证动态收敛为单一主按钮与渐进式展开。远程 MCP 状态以 Pi 实际写入的 `mcp-auth.json` 为准，登录完成与重启后均从同一文件读取。Pi 数据目录支持 `PI_CODING_AGENT_DIR`，默认是 `~/.pi/agent`。
 - 自定义模型与提供商（`~/.pi/agent/models.json`）：当某个提供商显式配置了非空 `models` 列表时，`electron/pi-rpc.ts` 的 `filterModelsByModelsJson` 会严格按该列表过滤对话下拉框中的模型，避免与 Pi 内置同名提供商目录混杂；`PiConfigManager.tsx` 为每个模型提供「测试」按钮（`pi-config:test-model`），直接验证接口连通性并提示生图等非对话专用接口模型。
 - 用量费用保留原始币种，切换显示币种时统一折算。官网单价使用设置中的默认 CLI 与其默认模型。Token 与按图计费的媒体用量分开统计。
 - 生图和生视频在「设置 → 模型」中按提供商配置，支持复用地址和 Key、自动识别接口及从提示词推断画幅。`@image` / `@video` 直接调用配置的模型。Pi 中要求先问答的任务先进入对话，收齐答案后可通过 `sigma_generate_image` 使用 Desk 生图配置。只有明确支持媒体输出的能力声明或已知生图型号可跳过普通直出路由。外部 CLI 使用各自的工具。
@@ -31,7 +32,7 @@
    - 三栏结构：48px 左侧功能图标栏 + 264px 项目/会话树侧边栏（支持置顶项目、筛选、搜索、多会话展开）+ 纯白圆角对话画布 + 可折叠右侧面板（Git Diff 审阅、项目文件树、Pi 会话分支树、快捷终端）。
    - 左侧功能图标栏与相邻栏之间用一条浅色竖线分隔（`src/index.css` 的 `.icon-rail::after`），不占用布局宽度。
    - `src/components/IconRail.tsx` 的左下角齿轮直接打开「设置 → 账户」。
-   - 项目侧栏（`src/components/Sidebar.tsx`）通过「项目」标题右侧的 `+` 打开项目创建/添加窗口，或直接拖入本地文件夹；侧栏底部不重复放置「添加本地项目」按钮。
+   - 项目侧栏（`src/components/Sidebar.tsx`）通过「项目」标题右侧的 `+` 打开项目创建/添加窗口，或直接拖入本地文件夹；侧栏底部不重复放置「添加本地项目」按钮。非当前查看的会话在后台运行完成后，行尾时间位显示 Antigravity 风格浅蓝光晕圆点（`completedThreadIds` / `.thread-row-completed`），悬停时让位给操作按钮，切换查看或重新发起运行时自动清除。
    - 干净对话流：浅蓝用户气泡、无冗余外框的助手排版；用户消息下方提供「复制消息」与 Antigravity 风格的「撤回到此处」（`MessageItem.tsx` / `App.tsx` / `electron/main.ts` / `electron/workspace-changes.ts`）：点击后弹出轻量确认窗，展示该节点之后可回滚的本地文件改动（基于每轮 `beginTurn` 保存的 `beforeFiles` 快照，支持还原修改/删除并移除新增文件），确认后跨引擎（Pi `fork` / 外部 CLI 截断 `.jsonl` 并重置外部会话 ID）撤回对话、按勾选项还原本地文件，并将原消息文字与图片附件回填到底部输入框自动聚焦；「思考中 / 用时」和「N/M 步骤」分别控制运行日志与任务步骤，有文件变更的回复下方提供审阅卡。
    - 底部 Codex 悬浮输入卡片：附件/粘贴截图、权限模式切换（帮我批准 / 自动信任 / 只读审查）、实时上下文 Token 占用环（点击一键 `/compact`）、模型与思考强度选择器、运行中随时引导（`Steer`）或排队追问（`Follow-up`）。
 
@@ -163,6 +164,7 @@ npm run dist:win
 - `electron/media-gen.ts` 在成功出图后记录实际计量字段。`electron/usage-rate-rules.ts` 按百炼 3.0 系列的输入和输出张数及输出档位估算费用，也按 MiniMax H3 Image 的文本输入、图像输入和图像输出 Token 分开计费。图片费用在「按图片统计」展示，按官网标准价估算。旧会话只在成功摘要、输出附件和对应输入消息一致时补录张数，缺少提供商或计量值的记录标记待核算。[百炼图像 API](https://help.aliyun.com/zh/model-studio/qwen-image-generation-and-editing-api-reference) [MiniMax 定价](https://platform.minimax.cn/docs/pricing/overview)
 - 「更新官网单价」由 `electron/usage-pricing.ts` 根据已配置的 Base URL 识别厂商和地区。`electron/usage-pricing-cli.ts` 按默认 CLI 启动临时查询，Pi 和 ACP 接收应用读取的官网资料，Codex 使用官网搜索。结果校验官方来源后关联 API 主机保存。DeepSeek 中国官方直连可按记录时间区分高峰和空闲，2026 与 2027 节假日表来自国务院通知。[DeepSeek 定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) [2026 节假日](https://www.beijing.gov.cn/cs/gncs/zcwj/202603/t20260327_4568275.html) [2027 节假日](https://chinajob.mohrss.gov.cn/h5/c/2026-11-09/635850.shtml)
 - 编辑单价时切换币种会换算已填单价，空输入无法保存。旧版误存的全零覆盖会回退到可用的原费用，新版显式零费率仍可使用。更新失败时检查默认 CLI 登录、官网连接和提供商的 Base URL。
+- `src/components/UsageAnalyticsView.tsx` 中承接卡片的分组标题（CLI 剩余额度、用量总览、按提供商与模型统计、按项目统计）使用 `.usage-section-title-flat` 去除冗余底线；「用量总览」（`.usage-overview-grid`）采用四张独立纯白圆角卡片（`13px` 圆角、`12px` 间距与细线描边），「CLI 剩余额度与配额窗口」卡片支持长按（约 `160ms`）或抓握右上角隐式手柄拖拽调整顺序，自定义顺序持久化在 `localStorage`（`pi_desk_usage_quota_order_v1`）。
 
 ## 聊天内图片预览
 

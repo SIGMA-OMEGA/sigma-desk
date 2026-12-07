@@ -374,9 +374,9 @@ export const MemoryPersonalizationPanel: React.FC<MemoryPersonalizationPanelProp
                   className={`tab-pill ${filterKind === k ? 'active' : ''}`}
                   style={{
                     fontSize: 11.5,
-                    border: filterKind === k ? '1px solid #bfdbfe' : '1px solid #e5e7eb',
-                    background: filterKind === k ? '#eff6ff' : '#fff',
-                    color: filterKind === k ? '#2563eb' : '#64748b',
+                    border: filterKind === k ? '1px solid var(--border-focus)' : '1px solid var(--border-card)',
+                    background: filterKind === k ? 'var(--accent-blue-soft)' : 'var(--bg-elevated)',
+                    color: filterKind === k ? 'var(--accent-blue)' : 'var(--text-secondary)',
                   }}
                   onClick={() => setFilterKind(k)}
                 >
@@ -398,10 +398,10 @@ export const MemoryPersonalizationPanel: React.FC<MemoryPersonalizationPanelProp
                   padding: '18px 12px',
                   textAlign: 'center',
                   fontSize: 12.5,
-                  color: '#94a3b8',
-                  background: '#fff',
+                  color: 'var(--text-muted)',
+                  background: 'var(--bg-elevated)',
                   borderRadius: 10,
-                  border: '1px dashed #e2e8f0',
+                  border: '1px dashed var(--border-card)',
                 }}
               >
                 暂无记忆条目。可点击上方「同步外部 CLI 记忆」或「立即学习更新」，或在任意 CLI 对话中直接说「记住…」。
@@ -429,8 +429,8 @@ export const MemoryPersonalizationPanel: React.FC<MemoryPersonalizationPanelProp
                         gap: 10,
                         padding: '9px 11px',
                         borderRadius: 9,
-                        background: '#fff',
-                        border: '1px solid #eaedf2',
+                        background: 'var(--bg-elevated)',
+                        border: '1px solid var(--border-card)',
                       }}
                     >
                       <div style={{ flex: 1, minWidth: 0 }}>
@@ -453,8 +453,8 @@ export const MemoryPersonalizationPanel: React.FC<MemoryPersonalizationPanelProp
                                 fontSize: 10.5,
                                 padding: '1px 6px',
                                 borderRadius: 999,
-                                background: '#f1f5f9',
-                                color: '#475569',
+                                background: 'var(--bg-subtle)',
+                                color: 'var(--text-secondary)',
                               }}
                             >
                               {projName}
@@ -467,16 +467,16 @@ export const MemoryPersonalizationPanel: React.FC<MemoryPersonalizationPanelProp
                                 fontSize: 10.5,
                                 padding: '1px 6px',
                                 borderRadius: 999,
-                                background: '#f8fafc',
-                                color: '#64748b',
-                                border: '1px solid #e2e8f0',
+                                background: 'var(--bg-subtle)',
+                                color: 'var(--text-muted)',
+                                border: '1px solid var(--border-hairline)',
                               }}
                             >
                               {tag}
                             </span>
                           ))}
                         </div>
-                        <div style={{ fontSize: 12.5, color: '#1e293b', lineHeight: 1.5, wordBreak: 'break-word' }}>
+                        <div style={{ fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.5, wordBreak: 'break-word' }}>
                           {item.content}
                         </div>
                       </div>

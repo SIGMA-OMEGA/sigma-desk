@@ -148,8 +148,8 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
                 display: 'inline-flex',
                 padding: 3,
                 borderRadius: 999,
-                background: '#f1f3f5',
-                border: '1px solid #e5e7eb',
+                background: 'var(--bg-subtle)',
+                border: '1px solid var(--border-card)',
                 gap: 2,
               }}
             >
@@ -178,8 +178,8 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
                       border: 'none',
                       fontSize: 12.5,
                       fontWeight: active ? 600 : 500,
-                      background: active ? '#ffffff' : 'transparent',
-                      color: active ? '#0f172a' : '#64748b',
+                      background: active ? 'var(--bg-elevated)' : 'transparent',
+                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                       boxShadow: active ? '0 1px 3px rgba(15,23,42,0.08)' : 'none',
                       cursor: 'pointer',
                       transition: 'all 0.14s ease',
@@ -201,7 +201,7 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
               style={{
                 marginTop: 5,
                 fontSize: 12.5,
-                color: '#1e293b',
+                color: 'var(--text-primary)',
                 fontFamily: 'var(--font-mono)',
                 wordBreak: 'break-all',
               }}
@@ -217,8 +217,8 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
                 borderRadius: 999,
                 padding: '6px 14px',
                 fontSize: 12.5,
-                background: '#f1f3f5',
-                borderColor: 'transparent',
+                background: 'var(--bg-subtle)',
+                borderColor: 'var(--border-card)',
               }}
               onClick={() => void handleChangeDownloadDir()}
             >
@@ -244,9 +244,9 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
                 borderRadius: 999,
                 padding: '6px 14px',
                 fontSize: 12.5,
-                background: '#f1f3f5',
-                borderColor: 'transparent',
-                color: history.length > 0 ? '#1e293b' : '#94a3b8',
+                background: 'var(--bg-subtle)',
+                borderColor: 'var(--border-card)',
+                color: history.length > 0 ? 'var(--text-primary)' : 'var(--text-muted)',
               }}
               onClick={() => void handleClearHistory()}
             >
@@ -390,8 +390,8 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
                 borderRadius: 999,
                 padding: '6px 14px',
                 fontSize: 12.5,
-                background: '#f1f3f5',
-                borderColor: 'transparent',
+                background: 'var(--bg-subtle)',
+                borderColor: 'var(--border-card)',
               }}
               onClick={() => setEditingRules((v) => !v)}
             >
@@ -403,8 +403,8 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
         {editingRules && (
           <div
             style={{
-              borderTop: '1px solid #eef0f4',
-              background: '#fafbfc',
+              borderTop: '1px solid var(--border-hairline)',
+              background: 'var(--bg-subtle)',
               padding: '14px 16px',
               display: 'grid',
               gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
@@ -414,8 +414,8 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
             {/* Allowed URLs */}
             <div
               style={{
-                background: '#fff',
-                border: '1px solid #e5e7eb',
+                background: 'var(--bg-elevated)',
+                border: '1px solid var(--border-card)',
                 borderRadius: 12,
                 padding: 12,
                 display: 'flex',
@@ -482,8 +482,8 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
             {/* Denied URLs */}
             <div
               style={{
-                background: '#fff',
-                border: '1px solid #e5e7eb',
+                background: 'var(--bg-elevated)',
+                border: '1px solid var(--border-card)',
                 borderRadius: 12,
                 padding: 12,
                 display: 'flex',

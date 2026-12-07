@@ -70,6 +70,7 @@ interface SidebarProps {
   draftProjectId?: string | null;
   activeSection: ActiveNavSection;
   streamingThreadIds: Set<string>;
+  completedThreadIds?: ReadonlySet<string>;
   enabledPluginCount: number;
   renameRequest?: { threadId: string; nonce: number } | null;
   searchRequested: boolean;
@@ -158,6 +159,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   draftProjectId = null,
   activeSection,
   streamingThreadIds,
+  completedThreadIds,
   enabledPluginCount,
   renameRequest = null,
   searchRequested,
@@ -317,7 +319,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
     for (const p of projects) map.set(p.id, []);
     for (const t of threads) {
       if (t.archived) continue;
-      if (onlyActiveFilter && !streamingThreadIds.has(t.id) && t.id !== activeThreadId) continue;
+      if (
+        onlyActiveFilter &&
+        !streamingThreadIds.has(t.id) &&
+        !completedThreadIds?.has(t.id) &&
+        t.id !== activeThreadId
+      ) {
+        continue;
+      }
       const proj = projectById.get(t.projectId);
       if (!proj) continue;
       if (q && !t.title.toLowerCase().includes(q) && !proj.name.toLowerCase().includes(q)) {
@@ -343,7 +352,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
       standaloneThreads: standalone,
       filteredThreadsByProject: map,
     };
-  }, [projects, projectById, threads, searchQuery, onlyActiveFilter, streamingThreadIds, activeThreadId]);
+  }, [
+    projects,
+    projectById,
+    threads,
+    searchQuery,
+    onlyActiveFilter,
+    streamingThreadIds,
+    completedThreadIds,
+    activeThreadId,
+  ]);
 
   const sortedProjects = useMemo(() => {
     const copy = [...projects];
@@ -422,6 +440,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const { inPinnedSection = false, containerCollapsed = false } = options;
     const isActive = activeSection === 'chat' && !isDraftNewChat && activeThreadId === t.id;
     const isRunning = streamingThreadIds.has(t.id);
+    const isCompleted = !isRunning && !isActive && Boolean(completedThreadIds?.has(t.id));
     const isRenaming = renamingThreadId === t.id;
     const isContextTarget = contextMenu?.kind === 'thread' && contextMenu.thread.id === t.id;
     return (
@@ -429,7 +448,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
         key={t.id}
         className={`thread-row ${inPinnedSection ? 'pinned-section-row' : ''} ${
           isActive ? 'active' : ''
-        } ${isRunning ? 'is-running' : ''} ${isContextTarget ? 'context-open' : ''}`}
+        } ${isRunning ? 'is-running' : ''} ${isCompleted ? 'is-completed' : ''} ${
+          isContextTarget ? 'context-open' : ''
+        }`}
         onClick={() => {
           if (!isRenaming) onSelectThread(t.id);
         }}
@@ -489,6 +510,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <span className="thread-row-running" aria-label="运行中" title="运行中">
                 <LiveDotsIcon size={14} />
               </span>
+            ) : isCompleted ? (
+              <CodexTooltip label="运行已完成" placement="top">
+                <span className="thread-row-completed" aria-label="运行已完成">
+                  <span className="thread-row-completed-dot" />
+                </span>
+              </CodexTooltip>
             ) : (
               <span className="thread-row-time" aria-hidden="true">
                 {formatCompactRelativeTime(t.updatedAt, nowTick)}

@@ -389,6 +389,25 @@ export interface UserQuestion {
   secret: boolean;
 }
 
+export interface AppearanceThemePalette {
+  preset: string;
+  background: string;
+  foreground: string;
+  accent: string;
+}
+
+export interface AppearanceSettings {
+  conversationSteps?: 'default' | 'verbose';
+  theme?: 'system' | 'light' | 'dark';
+  contrast?: 'default' | 'strong';
+  font?: 'system' | 'inter' | 'serif' | 'mono';
+  fontSize?: number;
+  lightTheme?: AppearanceThemePalette;
+  darkTheme?: AppearanceThemePalette;
+  conversationWidth?: 'narrow' | 'default' | 'wide' | 'fill';
+  screenReaderMode?: boolean;
+}
+
 export interface AppSettings {
   piBinaryPath: string;
   codexBinaryPath?: string;
@@ -403,6 +422,7 @@ export interface AppSettings {
   voice?: VoiceSettings;
   memory?: MemorySettings;
   browser?: BrowserSettings;
+  appearance?: AppearanceSettings;
   defaultPermissionMode: PermissionMode;
   queuedMessageMode?: QueuedMessageMode;
   sendMessageShortcut?: SendMessageShortcut;

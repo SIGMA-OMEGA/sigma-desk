@@ -18,9 +18,9 @@ import {
   Server,
   Check,
   Copy,
-  KeyRound,
   ChevronRight,
 } from 'lucide-react';
+import { CodexTooltip } from './CodexTooltip';
 import {
   CLI_FRONTEND_CATALOG,
   CliProviderIcon,
@@ -83,6 +83,11 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [loggingOutId, setLoggingOutId] = useState<string | null>(null);
   const [showAdvancedConfig, setShowAdvancedConfig] = useState(false);
+  const [refreshDone, setRefreshDone] = useState(false);
+  const [wizardReauthOpen, setWizardReauthOpen] = useState(false);
+  const [copiedInstallCmd, setCopiedInstallCmd] = useState(false);
+  const refreshDoneTimerRef = useRef<number | null>(null);
+  const copiedInstallTimerRef = useRef<number | null>(null);
 
   // Selected detail form drafts
   const [displayNameDraft, setDisplayNameDraft] = useState('');
@@ -132,7 +137,7 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
     ];
   }, [settings.cliProviders]);
 
-  const refreshEngines = async (silent = true) => {
+  const refreshEngines = async (silent = true, showInPlace = false) => {
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
     setChecking(true);
@@ -150,14 +155,29 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
           );
         }
       }
-      if (!silent) onNotify('已完成本机智能体提供方检查');
+      if (showInPlace) {
+        setRefreshDone(true);
+        if (refreshDoneTimerRef.current) window.clearTimeout(refreshDoneTimerRef.current);
+        refreshDoneTimerRef.current = window.setTimeout(() => {
+          setRefreshDone(false);
+        }, 1800);
+      } else if (!silent) {
+        onNotify('已完成本机智能体提供方检查');
+      }
     } catch (err: any) {
-      if (!silent) onNotify(`检查失败：${err?.message || String(err)}`);
+      if (!silent || showInPlace) onNotify(`检查失败：${err?.message || String(err)}`);
     } finally {
       refreshInFlightRef.current = false;
       setChecking(false);
     }
   };
+
+  useEffect(() => {
+    return () => {
+      if (refreshDoneTimerRef.current) window.clearTimeout(refreshDoneTimerRef.current);
+      if (copiedInstallTimerRef.current) window.clearTimeout(copiedInstallTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     void refreshEngines(true);
@@ -305,12 +325,12 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
         ].filter(Boolean);
         setTestResults((prev) => ({
           ...prev,
-          [engineId]: { ok: true, message: `握手成功：${parts.join(' ')}` },
+          [engineId]: { ok: true, message: `连接正常 · ${parts.join(' ')}` },
         }));
       } else {
         setTestResults((prev) => ({
           ...prev,
-          [engineId]: { ok: false, message: res?.error || '连接握手失败' },
+          [engineId]: { ok: false, message: res?.error || '连接测试失败' },
         }));
       }
     } catch (err: any) {
@@ -381,6 +401,7 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
       await window.piDesktop?.saveCliEngineApiKey(engineId, key);
       setApiKeyDraft('');
       setAuthPanelEngineId(null);
+      setWizardReauthOpen(false);
       await refreshEngines(true);
       onNotify('API Key 已保存并生效');
     } catch (err: any) {
@@ -408,101 +429,142 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
     }
   };
 
-  const renderCompatibleAuthPanel = (engineId: string) => {
-    if (authPanelEngineId !== engineId) return null;
+  const renderCompatibleAuthPanel = (
+    engineId: string,
+    options?: { embedded?: boolean; primaryCta?: boolean; loggedIn?: boolean }
+  ) => {
+    const embedded = options?.embedded === true;
+    const primaryCta = options?.primaryCta !== false;
+    const isAlreadyLoggedIn = options?.loggedIn === true;
+    if (!embedded && authPanelEngineId !== engineId) return null;
+
+    const provider = configuredProviders.find((p) => p.id === engineId);
     const info = engineById.get(engineId);
     const modes = info?.loginModes ?? ['terminal-oauth', 'api-key'];
-    const hasOAuth = modes.includes('terminal-oauth');
-    const hasApiKey = modes.includes('api-key');
+    const isPi = provider?.protocol === 'pi-rpc' || modes.includes('pi-oauth');
+    const supportsInAppCode = modes.includes('in-app-code');
+    const hasOAuth = !isPi && (modes.includes('terminal-oauth') || supportsInAppCode);
+    const hasApiKey = !isPi && modes.includes('api-key');
+    const showSegmented = hasOAuth && hasApiKey;
+    const activeTab: 'oauth' | 'apikey' = showSegmented
+      ? authPanelTab
+      : hasApiKey && !hasOAuth
+        ? 'apikey'
+        : 'oauth';
+
+    const ctaClass = primaryCta ? 'btn btn-blue' : 'btn';
 
     return (
-      <div className="ap-login-box">
-        <div className="ap-login-box-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {hasOAuth && (
-              <button
-                type="button"
-                className={`ap-auth-mode-tab ${authPanelTab === 'oauth' ? 'active' : ''}`}
-                onClick={() => setAuthPanelTab('oauth')}
-              >
-                <Terminal size={12.5} />
-                <span>官方 CLI 登录</span>
-              </button>
+      <div className={embedded ? 'ap-auth-embedded' : 'ap-login-box'}>
+        {(showSegmented || !embedded) && (
+          <div className="ap-login-box-head">
+            {showSegmented ? (
+              <div className="appearance-segmented ap-auth-segmented" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'oauth'}
+                  className={`appearance-segmented-btn ${activeTab === 'oauth' ? 'active' : ''}`}
+                  onClick={() => setAuthPanelTab('oauth')}
+                >
+                  官方登录
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'apikey'}
+                  className={`appearance-segmented-btn ${activeTab === 'apikey' ? 'active' : ''}`}
+                  onClick={() => setAuthPanelTab('apikey')}
+                >
+                  API Key
+                </button>
+              </div>
+            ) : (
+              <span className="ap-auth-single-title">
+                {isPi ? 'Pi 订阅 OAuth' : activeTab === 'apikey' ? 'API Key 凭据' : '官方登录'}
+              </span>
             )}
-            {hasApiKey && (
-              <button
-                type="button"
-                className={`ap-auth-mode-tab ${authPanelTab === 'apikey' ? 'active' : ''}`}
-                onClick={() => setAuthPanelTab('apikey')}
-              >
-                <KeyRound size={12.5} />
-                <span>API Key 认证</span>
-              </button>
+            {!embedded && (
+              <CodexTooltip label="收起" placement="top">
+                <button
+                  type="button"
+                  className="icon-btn-sm"
+                  style={{ width: 24, height: 24 }}
+                  onClick={() => setAuthPanelEngineId(null)}
+                >
+                  <X size={13.5} />
+                </button>
+              </CodexTooltip>
             )}
           </div>
-          <button
-            type="button"
-            className="icon-btn-sm"
-            style={{ width: 22, height: 22 }}
-            onClick={() => setAuthPanelEngineId(null)}
-            title="关闭"
-          >
-            <X size={13} />
-          </button>
-        </div>
+        )}
 
-        {authPanelTab === 'oauth' && hasOAuth ? (
-          <div style={{ marginTop: 4 }}>
+        {isPi ? (
+          <div className="ap-auth-pane">
             <div className="ap-login-box-desc">
-              将直接打开浏览器进行官方授权登录（后台运行 <code>{info?.loginCommand || 'cli login'}</code>，不弹出终端窗口），完成后自动同步登录状态。
+              使用 Pi 内置 OAuth 管理订阅账户，完成授权后将自动同步状态。
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
+            <div className="ap-auth-action-row">
               <button
                 type="button"
-                className="btn btn-blue"
-                style={{ padding: '5px 12px', fontSize: 12.2 }}
+                className={ctaClass}
+                onClick={() => onOpenPiOAuth()}
+              >
+                <ExternalLink size={13} />
+                <span>{isAlreadyLoggedIn ? '管理 OAuth 账户' : '前往 OAuth 登录'}</span>
+              </button>
+            </div>
+          </div>
+        ) : activeTab === 'oauth' && hasOAuth ? (
+          <div className="ap-auth-pane">
+            <div className="ap-login-box-desc">
+              {supportsInAppCode
+                ? '打开系统浏览器完成官方授权后，将页面返回的授权码粘贴到此处即可。'
+                : '将打开系统浏览器完成官方授权，登录完成后状态会自动同步。'}
+            </div>
+            <div className="ap-auth-action-row">
+              <button
+                type="button"
+                className={ctaClass}
                 onClick={() => handleLoginEngine(engineId, true)}
               >
-                <ExternalLink size={12.5} />
-                <span>打开官方登录</span>
+                <ExternalLink size={13} />
+                <span>{isAlreadyLoggedIn ? '重新打开官方登录' : '打开官方登录'}</span>
               </button>
-              <button
-                type="button"
-                className="btn"
-                style={{ padding: '5px 10px', fontSize: 12.2 }}
-                onClick={() => refreshEngines(false)}
-              >
-                <RefreshCw size={12} />
-                <span>我已完成登录，刷新状态</span>
-              </button>
+              {!supportsInAppCode && info?.loginCommand && (
+                <span className="ap-auth-cmd-hint">
+                  后台运行 <code>{info.loginCommand}</code>
+                </span>
+              )}
             </div>
           </div>
         ) : (
-          <div style={{ marginTop: 4 }}>
+          <div className="ap-auth-pane">
             <div className="ap-login-box-desc">
-              直接配置 API Key，启动 {info?.name || engineId} 时将自动通过环境变量{' '}
-              <code>{info?.apiKeyEnvVar || 'API_KEY'}</code> 注入，无需手动修改系统环境变量。
+              保存在本机，启动 {info?.name || provider?.displayName || engineId} 时自动通过{' '}
+              <code>{info?.apiKeyEnvVar || 'API_KEY'}</code> 注入。
             </div>
             <div className="ap-login-input-row">
               <input
-                autoFocus
+                autoFocus={!embedded || !isAlreadyLoggedIn}
                 type="password"
-                className="input-field"
-                style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12.2, padding: '7px 10px' }}
+                className="input-field ap-auth-key-input"
                 placeholder={`输入 ${info?.apiKeyEnvVar || 'API Key'}（如 sk-...）`}
                 value={apiKeyDraft}
                 onChange={(e) => setApiKeyDraft(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleSaveProviderApiKey(engineId);
+                  if (e.key === 'Enter' && apiKeyDraft.trim()) {
+                    handleSaveProviderApiKey(engineId);
+                  }
                 }}
               />
               <button
                 type="button"
-                className="btn btn-blue"
+                className={ctaClass}
                 disabled={!apiKeyDraft.trim()}
                 onClick={() => handleSaveProviderApiKey(engineId)}
               >
-                <span>保存并认证</span>
+                <span>{isAlreadyLoggedIn ? '更新凭据' : '保存并认证'}</span>
               </button>
             </div>
           </div>
@@ -537,10 +599,11 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
     setSubmittingCode(false);
   };
 
-  const renderInlineLoginBox = (engineId: string) => {
+  const renderInlineLoginBox = (engineId: string, options?: { embedded?: boolean }) => {
     if (!loginSession || loginSession.engine !== engineId || loginSession.state === 'cancelled') {
       return null;
     }
+    const embedded = options?.embedded === true;
     const isDone = loginSession.state === 'success';
     const isErr = loginSession.state === 'error';
     const isVerifying = loginSession.state === 'verifying' || submittingCode;
@@ -548,59 +611,55 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
       configuredProviders.find((p) => p.id === engineId)?.displayName || engineId;
     const needsCode = loginSession.needsCodeInput === true;
     return (
-      <div className={`ap-login-box ${isDone ? 'ok' : isErr ? 'err' : ''}`}>
+      <div
+        className={`${embedded ? 'ap-auth-embedded' : 'ap-login-box'} ${isDone ? 'ok' : isErr ? 'err' : ''}`}
+      >
         <div className="ap-login-box-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 12.8 }}>
-            {isDone ? (
-              <CheckCircle2 size={14} color="#16a34a" />
-            ) : isErr ? (
-              <AlertCircle size={14} color="#dc2626" />
-            ) : (
-              <ExternalLink size={14} color="#2563eb" />
-            )}
+          <div className="ap-login-flow-title">
+            <span
+              className={`ap-status-dot ${isDone ? 'ok' : isErr ? 'err' : 'active'}`}
+              aria-hidden="true"
+            />
             <span>
               {isDone
                 ? '授权登录已完成'
                 : isErr
-                  ? '授权登录未完成'
+                  ? '授权未完成'
                   : needsCode
-                    ? '粘贴浏览器返回的授权代码以完成认证'
-                    : `请在浏览器中完成 ${providerName} 授权登录`}
+                    ? '粘贴浏览器授权码完成认证'
+                    : `正在等待 ${providerName} 浏览器授权…`}
             </span>
           </div>
           {!isDone && (
             <button
               type="button"
-              className="icon-btn-sm"
-              style={{ width: 22, height: 22 }}
+              className="ap-quiet-link-btn"
               onClick={() => handleCancelLogin(engineId)}
-              title="取消登录"
             >
-              <X size={13} />
+              取消
             </button>
           )}
         </div>
 
         {isDone ? (
-          <div style={{ fontSize: 12.2, color: '#047857', marginTop: 4 }}>
-            {providerName} 账号已完成本机官方认证，现在可以点击「测试连接」或直接开始对话。
+          <div className="ap-login-box-desc">
+            {providerName} 已完成本机认证，可直接测试连接或开始对话。
           </div>
         ) : needsCode ? (
-          <>
+          <div className="ap-auth-pane">
             <div className="ap-login-box-desc">
-              1. 在浏览器完成登录 → 2. 点击 <b>Copy to Clipboard</b> 复制授权码（如{' '}
-              <code>4/0AUn...</code>）→ 3. 粘贴到下方并提交：
+              在浏览器完成登录后，点击 <b>Copy to Clipboard</b> 复制授权码并粘贴到下方：
             </div>
 
             {loginSession.authUrl && (
-              <div style={{ marginTop: 6 }}>
+              <div>
                 <button
                   type="button"
                   className="ap-login-url-link"
                   onClick={() => window.piDesktop?.openExternalUrl(loginSession.authUrl!)}
                 >
                   <ExternalLink size={12} />
-                  <span>重新打开浏览器授权页面</span>
+                  <span>重新打开浏览器授权页</span>
                 </button>
               </div>
             )}
@@ -608,9 +667,8 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
             <div className="ap-login-input-row">
               <input
                 autoFocus
-                className="input-field"
-                style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12.2, padding: '7px 10px' }}
-                placeholder="在此粘贴授权代码（如 4/0AUn6Hd8...）或回调 URL"
+                className="input-field ap-auth-key-input"
+                placeholder="粘贴授权代码（如 4/0AUn6Hd8...）或回调 URL"
                 value={loginCodeInput}
                 disabled={isVerifying}
                 onChange={(e) => setLoginCodeInput(e.target.value)}
@@ -631,18 +689,31 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
             </div>
 
             {isErr && loginSession.error && (
-              <div style={{ fontSize: 12, color: '#b91c1c', marginTop: 6 }}>
-                {loginSession.error}（可重新点击「登录账号」获取新授权码）
+              <div className="ap-login-error-note">
+                {loginSession.error}（可重新发起授权获取新代码）
               </div>
             )}
-          </>
+          </div>
         ) : (
-          <>
+          <div className="ap-auth-pane">
             <div className="ap-login-box-desc">
-              已在后台静默启动授权并尝试跳转浏览器，无需操作终端窗口。在浏览器完成登录后，此处将自动刷新认证状态。
+              已在后台发起授权并打开浏览器，完成登录后此处会自动更新状态。
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+            <div className="ap-auth-action-row">
+              <button
+                type="button"
+                className="btn"
+                disabled={checking}
+                onClick={() => refreshEngines(true, true)}
+              >
+                {refreshDone ? (
+                  <Check size={12.5} className="ap-icon-ok" />
+                ) : (
+                  <RefreshCw size={12.5} className={checking ? 'spin' : ''} />
+                )}
+                <span>{checking ? '检查中…' : refreshDone ? '已更新' : '检查登录状态'}</span>
+              </button>
               {loginSession.authUrl && (
                 <button
                   type="button"
@@ -650,26 +721,15 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
                   onClick={() => window.piDesktop?.openExternalUrl(loginSession.authUrl!)}
                 >
                   <ExternalLink size={12} />
-                  <span>打开浏览器授权页面</span>
+                  <span>重新打开授权页</span>
                 </button>
               )}
-              <button
-                type="button"
-                className="btn"
-                style={{ padding: '4px 10px', fontSize: 12 }}
-                onClick={() => refreshEngines(false)}
-              >
-                <RefreshCw size={12} />
-                <span>刷新状态</span>
-              </button>
             </div>
 
             {isErr && loginSession.error && (
-              <div style={{ fontSize: 12, color: '#b91c1c', marginTop: 6 }}>
-                {loginSession.error}
-              </div>
+              <div className="ap-login-error-note">{loginSession.error}</div>
             )}
-          </>
+          </div>
         )}
       </div>
     );
@@ -708,6 +768,9 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
     setWizardBinary('');
     setWizardArgs('acp');
     setCreatedProviderId(null);
+    setWizardReauthOpen(false);
+    setAuthPanelEngineId(null);
+    setApiKeyDraft('');
     setAddModalOpen(true);
     void runCatalogScan();
   };
@@ -779,6 +842,11 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
 
     setCreatedProviderId(targetId);
     setSelectedId(targetId);
+    setWizardReauthOpen(false);
+    setAuthPanelEngineId(null);
+    setApiKeyDraft('');
+    const targetInfo = engineById.get(targetId);
+    setAuthPanelTab(targetInfo?.loginModes?.[0] === 'api-key' ? 'apikey' : 'oauth');
     await updateProviderList(nextList);
     setWizardStep(3);
   };
@@ -1002,7 +1070,7 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
                     onClick={() => handleTestEngine(selectedProvider.id)}
                   >
                     <PlugZap size={12.5} />
-                    <span>{testingId === selectedProvider.id ? '握手中…' : '测试连接'}</span>
+                    <span>{testingId === selectedProvider.id ? '测试中…' : '测试连接'}</span>
                   </button>
                 )}
               </div>
@@ -1074,7 +1142,9 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
             )}
 
             {renderInlineLoginBox(selectedProvider.id)}
-            {renderCompatibleAuthPanel(selectedProvider.id)}
+            {renderCompatibleAuthPanel(selectedProvider.id, {
+              loggedIn: Boolean(selectedInfo?.loggedIn),
+            })}
 
             {/* 显示名称 row (exact Image 1 bottom row) */}
             <div className="ap-detail-row">
@@ -1223,42 +1293,55 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
               <div>
                 <h3 className="ap-modal-title">添加提供方</h3>
                 <div className="ap-modal-subtitle">
-                  在 {hostname} 上添加账户或配置 CLI 智能体提供方。
+                  在 {hostname} 上添加或配置 CLI 智能体提供方
                 </div>
               </div>
-              <button
-                type="button"
-                className="icon-btn-sm"
-                onClick={() => setAddModalOpen(false)}
-                title="关闭"
-              >
-                <X size={16} />
-              </button>
+              <CodexTooltip label="关闭" shortcut="Esc" placement="left">
+                <button
+                  type="button"
+                  className="icon-btn-sm ap-modal-close"
+                  onClick={() => setAddModalOpen(false)}
+                >
+                  <X size={15} />
+                </button>
+              </CodexTooltip>
             </div>
 
-            {/* 3-Step Indicator Bar (Image 2: 1 提供方 / 2 标识 / 3 登录) */}
-            <div className="ap-wizard-steps">
+            {/* Borderless Quiet Horizontal Stepper */}
+            <div className="ap-wizard-steps" role="navigation" aria-label="添加步骤">
               {(
                 [
                   { step: 1, label: '提供方' },
                   { step: 2, label: '标识' },
                   { step: 3, label: '登录' },
                 ] as const
-              ).map((s) => (
-                <button
-                  key={s.step}
-                  type="button"
-                  className={`ap-wizard-step ${wizardStep === s.step ? 'active' : wizardStep > s.step ? 'done' : ''}`}
-                  onClick={() => {
-                    if (s.step < wizardStep) setWizardStep(s.step);
-                  }}
-                >
-                  <span className="ap-wizard-step-num">
-                    {wizardStep > s.step ? <Check size={11} /> : s.step}
-                  </span>
-                  <span>{s.label}</span>
-                </button>
-              ))}
+              ).map((s, idx) => {
+                const isActive = wizardStep === s.step;
+                const isDone = wizardStep > s.step;
+                return (
+                  <React.Fragment key={s.step}>
+                    {idx > 0 && (
+                      <span
+                        className={`ap-wizard-step-line ${wizardStep >= s.step ? 'reached' : ''}`}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      className={`ap-wizard-step ${isActive ? 'active' : isDone ? 'done' : ''}`}
+                      disabled={s.step > wizardStep}
+                      onClick={() => {
+                        if (s.step < wizardStep) setWizardStep(s.step);
+                      }}
+                    >
+                      <span className="ap-wizard-step-num">
+                        {isDone ? <Check size={10.5} strokeWidth={2.5} /> : s.step}
+                      </span>
+                      <span>{s.label}</span>
+                    </button>
+                  </React.Fragment>
+                );
+              })}
             </div>
 
             <div className="ap-modal-body">
@@ -1487,16 +1570,18 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
               {/* STEP 2: 标识与启动命令配置 */}
               {wizardStep === 2 && (
                 <div className="ap-wizard-form">
-                  <div className="ap-wizard-selected-banner">
-                    <CliProviderIcon
-                      presetId={isCustomAcpMode ? 'custom-acp' : draftPreset?.presetId || 'custom-acp'}
-                      size={20}
-                    />
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 13.5, color: '#1a1d24' }}>
+                  <div className="ap-wizard-identity">
+                    <div className="ap-wizard-identity-icon">
+                      <CliProviderIcon
+                        presetId={isCustomAcpMode ? 'custom-acp' : draftPreset?.presetId || 'custom-acp'}
+                        size={19}
+                      />
+                    </div>
+                    <div className="ap-wizard-identity-meta">
+                      <div className="ap-wizard-identity-name">
                         {isCustomAcpMode ? '本地 ACP 命令' : draftPreset?.name}
                       </div>
-                      <div style={{ fontSize: 12, color: '#6b7280' }}>
+                      <div className="ap-wizard-identity-sub">
                         {isCustomAcpMode
                           ? '通过标准 Agent Client Protocol (JSON-RPC stdio) 接入任意本地 CLI 智能体'
                           : draftPreset?.description}
@@ -1504,7 +1589,7 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
                     </div>
                   </div>
 
-                  <div className="pi-hform" style={{ marginTop: 14 }}>
+                  <div className="pi-hform ap-wizard-hform">
                     <div className="pi-hform-row">
                       <label className="pi-hform-label">显示名称</label>
                       <div className="pi-hform-field">
@@ -1552,155 +1637,288 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
                     )}
                   </div>
 
-                  <div className="ap-wizard-footer">
+                  <div className="ap-wizard-footer has-left">
                     <button
                       type="button"
-                      className="btn"
+                      className="ap-wizard-ghost-btn"
                       onClick={() => setWizardStep(1)}
                     >
                       上一步
                     </button>
                     <button
                       type="button"
-                      className="btn btn-blue"
+                      className="btn btn-primary"
                       onClick={commitWizardStep2}
                     >
-                      保存并继续
+                      继续
                     </button>
                   </div>
                 </div>
               )}
 
-              {/* STEP 3: 登录与握手检查 */}
-              {wizardStep === 3 && createdProviderId && (
-                <div className="ap-wizard-form">
-                  <div className="ap-wizard-selected-banner">
-                    <CliProviderIcon
-                      presetId={createdInfo?.presetId || draftPreset?.presetId || 'custom-acp'}
-                      size={20}
-                    />
-                    <div style={{ flex: 1 }}>
-                      <div style={{ fontWeight: 600, fontSize: 13.5, color: '#1a1d24' }}>
-                        {createdInfo?.name || wizardName || '智能体提供方'}
-                      </div>
-                      <div style={{ fontSize: 12, color: '#6b7280', marginTop: 2 }}>
-                        {createdInfo?.authDetail || '已完成添加，可立即安装、登录或测试握手'}
-                      </div>
-                    </div>
-                    {createdInfo?.installed ? (
-                      <span className="pi-status-pill ok">
-                        <CheckCircle2 size={12} />
-                        <span>已安装</span>
-                      </span>
-                    ) : (
-                      <span className="pi-status-pill warn">
-                        <AlertCircle size={12} />
-                        <span>未安装</span>
-                      </span>
-                    )}
-                  </div>
+              {/* STEP 3: 登录与连接检查（Quiet UI 扁平单焦点布局） */}
+              {wizardStep === 3 && createdProviderId && (() => {
+                const isInstalled = createdInfo ? createdInfo.installed : true;
+                const isLoggedIn = Boolean(createdInfo?.loggedIn);
+                const isActiveLoginFlow = Boolean(
+                  loginSession &&
+                    loginSession.engine === createdProviderId &&
+                    loginSession.state !== 'cancelled'
+                );
+                const testResult = testResults[createdProviderId];
+                const isPiProvider =
+                  configuredProviders.find((p) => p.id === createdProviderId)?.protocol === 'pi-rpc';
+                const statusLabel = !createdInfo
+                  ? '检测中…'
+                  : !isInstalled
+                    ? '未安装'
+                    : isLoggedIn
+                      ? '已认证'
+                      : '未登录';
+                const statusTone = !createdInfo
+                  ? 'muted'
+                  : !isInstalled
+                    ? 'warn'
+                    : isLoggedIn
+                      ? 'ok'
+                      : 'muted';
+                const credentialSummary = (() => {
+                  if (!createdInfo) return '正在读取本机配置…';
+                  if (!isInstalled) return '本机未检测到可执行文件';
+                  if (createdInfo.authDetail) {
+                    const cleaned = createdInfo.authDetail.replace(/^已认证\s*[·•]\s*/, '');
+                    return cleaned;
+                  }
+                  return isLoggedIn ? '本机凭据已就绪' : '请完成授权或配置 API Key';
+                })();
 
-                  <div className="ap-wizard-login-actions">
-                    {createdInfo && !createdInfo.installed ? (
-                      <>
-                        {createdInfo.installCommand && (
+                return (
+                  <div className="ap-wizard-form ap-wizard-login-view">
+                    {/* Calm Identity & Status Header Strip (no box-in-box) */}
+                    <div className="ap-wizard-identity">
+                      <div className="ap-wizard-identity-icon">
+                        <CliProviderIcon
+                          presetId={createdInfo?.presetId || draftPreset?.presetId || 'custom-acp'}
+                          size={19}
+                        />
+                      </div>
+                      <div className="ap-wizard-identity-meta">
+                        <div className="ap-wizard-identity-name-row">
+                          <span className="ap-wizard-identity-name">
+                            {createdInfo?.name || wizardName || '智能体提供方'}
+                          </span>
+                          <span className={`ap-status-inline ${statusTone}`}>
+                            <span className={`ap-status-dot ${statusTone}`} aria-hidden="true" />
+                            <span>{statusLabel}</span>
+                          </span>
+                        </div>
+                        <div className="ap-wizard-identity-sub mono-aware">
+                          {credentialSummary}
+                        </div>
+                      </div>
+
+                      <div className="ap-wizard-identity-tools">
+                        {isInstalled && (
                           <button
                             type="button"
-                            className="btn btn-blue"
-                            onClick={() => handleInstallEngine(createdProviderId)}
+                            className="ap-quiet-tool-btn"
+                            disabled={testingId === createdProviderId}
+                            onClick={() => handleTestEngine(createdProviderId)}
                           >
-                            <Download size={13} />
-                            <span>一键安装官方 CLI</span>
+                            <PlugZap size={12.5} />
+                            <span>{testingId === createdProviderId ? '测试中…' : '测试连接'}</span>
                           </button>
                         )}
+                        <CodexTooltip
+                          label={refreshDone ? '状态已更新' : '刷新状态'}
+                          placement="top"
+                        >
+                          <button
+                            type="button"
+                            className="icon-btn-sm ap-quiet-icon-btn"
+                            disabled={checking}
+                            onClick={() => refreshEngines(true, true)}
+                            aria-label="刷新状态"
+                          >
+                            {refreshDone ? (
+                              <Check size={13.5} className="ap-icon-ok" />
+                            ) : (
+                              <RefreshCw size={13.5} className={checking ? 'spin' : ''} />
+                            )}
+                          </button>
+                        </CodexTooltip>
+                      </div>
+                    </div>
+
+                    {/* Subtle inline connection test result (hairline note, no loud banner) */}
+                    {testResult && (
+                      <div className={`ap-inline-status ${testResult.ok ? 'ok' : 'err'}`}>
+                        <span
+                          className={`ap-status-dot ${testResult.ok ? 'ok' : 'err'}`}
+                          aria-hidden="true"
+                        />
+                        <span className="ap-inline-status-text">{testResult.message}</span>
                         <button
                           type="button"
-                          className="btn"
-                          disabled={checking}
-                          onClick={() => refreshEngines(false)}
+                          className="icon-btn-sm ap-inline-status-close"
+                          onClick={() =>
+                            setTestResults((prev) => {
+                              const next = { ...prev };
+                              delete next[createdProviderId];
+                              return next;
+                            })
+                          }
+                          aria-label="关闭测试结果"
                         >
-                          <RefreshCw size={13} className={checking ? 'spin' : ''} />
-                          <span>我已安装，刷新状态</span>
+                          <X size={12} />
                         </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-blue"
-                          onClick={() => handleLoginEngine(createdProviderId)}
-                        >
-                          <Terminal size={13} />
-                          <span>登录 / 配置凭据</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={testingId === createdProviderId}
-                          onClick={() => handleTestEngine(createdProviderId)}
-                        >
-                          <PlugZap size={13} />
-                          <span>{testingId === createdProviderId ? '握手中…' : '测试连接握手'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={checking}
-                          onClick={() => refreshEngines(false)}
-                        >
-                          <RefreshCw size={13} className={checking ? 'spin' : ''} />
-                          <span>刷新状态</span>
-                        </button>
-                      </>
+                      </div>
                     )}
-                  </div>
 
-                  {createdInfo && !createdInfo.installed && createdInfo.installCommand && (
-                    <div
-                      style={{
-                        marginTop: 10,
-                        padding: '8px 10px',
-                        borderRadius: 8,
-                        background: '#f8fafc',
-                        border: '1px solid #e5e7eb',
-                        fontSize: 12,
-                        color: '#4b5563',
-                        lineHeight: 1.5,
-                      }}
-                    >
-                      检测到本机尚未安装命令行版 <code>{createdInfo.name}</code>，请先点击上方「一键安装官方 CLI」（将执行{' '}
-                      <code>{createdInfo.installCommand}</code>），安装完成后再刷新状态并登录。
-                    </div>
-                  )}
+                    {/* Main Contextual Auth Area */}
+                    <div className="ap-wizard-login-body">
+                      {!isInstalled ? (
+                        <div className="ap-auth-embedded">
+                          <div className="ap-login-box-desc">
+                            本机尚未检测到 <b>{createdInfo?.name || wizardName}</b> 命令行工具，安装后即可继续登录。
+                          </div>
+                          {createdInfo?.installCommand && (
+                            <div className="ap-cmd-row">
+                              <Terminal size={12.5} className="ap-cmd-row-icon" />
+                              <code>{createdInfo.installCommand}</code>
+                              <button
+                                type="button"
+                                className="ap-quiet-link-btn"
+                                onClick={() => {
+                                  navigator.clipboard
+                                    ?.writeText(createdInfo.installCommand)
+                                    .catch(() => {});
+                                  setCopiedInstallCmd(true);
+                                  if (copiedInstallTimerRef.current) {
+                                    window.clearTimeout(copiedInstallTimerRef.current);
+                                  }
+                                  copiedInstallTimerRef.current = window.setTimeout(() => {
+                                    setCopiedInstallCmd(false);
+                                  }, 1600);
+                                }}
+                              >
+                                {copiedInstallCmd ? (
+                                  <>
+                                    <Check size={12} className="ap-icon-ok" />
+                                    <span>已复制</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy size={12} />
+                                    <span>复制</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
+                          <div className="ap-auth-action-row">
+                            {createdInfo?.installCommand && (
+                              <button
+                                type="button"
+                                className="btn btn-blue"
+                                onClick={() => handleInstallEngine(createdProviderId)}
+                              >
+                                <Download size={13} />
+                                <span>安装官方 CLI</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={checking}
+                              onClick={() => refreshEngines(true, true)}
+                            >
+                              {refreshDone ? (
+                                <Check size={13} className="ap-icon-ok" />
+                              ) : (
+                                <RefreshCw size={13} className={checking ? 'spin' : ''} />
+                              )}
+                              <span>{checking ? '检测中…' : refreshDone ? '已检测' : '我已安装，重新检测'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : isActiveLoginFlow ? (
+                        renderInlineLoginBox(createdProviderId, { embedded: true })
+                      ) : isLoggedIn ? (
+                        <div className="ap-ready-section">
+                          <div className="ap-ready-row">
+                            <span className="ap-ready-hint">
+                              当前凭据已就绪，可直接用于对话。
+                            </span>
+                            {isPiProvider ? (
+                              <button
+                                type="button"
+                                className="ap-quiet-link-btn"
+                                onClick={() => onOpenPiOAuth()}
+                              >
+                                <span>管理 OAuth 账户</span>
+                                <ExternalLink size={12} />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="ap-quiet-link-btn"
+                                aria-expanded={wizardReauthOpen}
+                                onClick={() => setWizardReauthOpen((v) => !v)}
+                              >
+                                <span>{wizardReauthOpen ? '收起凭据选项' : '切换账户或凭据'}</span>
+                                <ChevronDown
+                                  size={13}
+                                  className={`ap-disclosure-chevron ${wizardReauthOpen ? 'open' : ''}`}
+                                />
+                              </button>
+                            )}
+                          </div>
 
-                  {renderInlineLoginBox(createdProviderId)}
-                  {renderCompatibleAuthPanel(createdProviderId)}
-
-                  {testResults[createdProviderId] && (
-                    <div
-                      className={`cli-engine-test-banner ${testResults[createdProviderId].ok ? 'ok' : 'err'}`}
-                      style={{ marginTop: 12 }}
-                    >
-                      {testResults[createdProviderId].ok ? (
-                        <CheckCircle2 size={13} />
+                          {!isPiProvider && (
+                            <div
+                              className={`ap-accordion ${wizardReauthOpen ? 'open' : ''}`}
+                              aria-hidden={!wizardReauthOpen}
+                            >
+                              <div className="ap-accordion-inner">
+                                <div className="ap-reauth-divider" />
+                                {renderCompatibleAuthPanel(createdProviderId, {
+                                  embedded: true,
+                                  primaryCta: false,
+                                  loggedIn: true,
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       ) : (
-                        <AlertCircle size={13} />
+                        renderCompatibleAuthPanel(createdProviderId, {
+                          embedded: true,
+                          primaryCta: true,
+                          loggedIn: false,
+                        })
                       )}
-                      <span>{testResults[createdProviderId].message}</span>
                     </div>
-                  )}
 
-                  <div className="ap-wizard-footer">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => setAddModalOpen(false)}
-                    >
-                      完成
-                    </button>
+                    <div className="ap-wizard-footer has-left">
+                      <button
+                        type="button"
+                        className="ap-wizard-ghost-btn"
+                        onClick={() => setWizardStep(2)}
+                      >
+                        上一步
+                      </button>
+                      <button
+                        type="button"
+                        className={isInstalled && isLoggedIn ? 'btn btn-primary' : 'btn'}
+                        onClick={() => setAddModalOpen(false)}
+                      >
+                        {isInstalled && isLoggedIn ? '完成' : !isInstalled ? '稍后配置' : '稍后登录'}
+                      </button>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
             </div>
           </div>
         </div>,

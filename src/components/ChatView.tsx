@@ -83,6 +83,7 @@ interface ChatViewProps {
   onToggleAgentTeam: (enabled: boolean) => void;
   queuedMessageMode?: QueuedMessageMode;
   sendMessageShortcut?: SendMessageShortcut;
+  conversationSteps?: 'default' | 'verbose';
   draftText: string;
   attachments: AttachmentItem[];
   setAttachments: React.Dispatch<React.SetStateAction<AttachmentItem[]>>;
@@ -160,6 +161,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onToggleAgentTeam,
   queuedMessageMode = 'steer',
   sendMessageShortcut = 'enter',
+  conversationSteps = 'default',
   draftText,
   attachments,
   setAttachments,
@@ -704,6 +706,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     key={msg.id}
                     message={msg}
                     compacting={msg.id === compactionInTurnId}
+                    conversationSteps={conversationSteps}
                     onCopy={onCopyText}
                     onBranchToNewChat={onBranchToNewChat}
                     skillNames={skillNames}
@@ -759,16 +762,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       textAlign: 'left',
                       padding: '12px 14px',
                       borderRadius: 12,
-                      border: '1px solid #e8eaef',
-                      background: '#fafbfc',
+                      border: '1px solid var(--border-card)',
+                      background: 'var(--bg-elevated)',
                       cursor: 'pointer',
                       fontFamily: 'inherit',
                     }}
                   >
-                    <div style={{ fontSize: 13, fontWeight: 600, color: '#1a1d24', marginBottom: 3 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 3 }}>
                       {card.title}
                     </div>
-                    <div style={{ fontSize: 12, color: '#8b92a1', lineHeight: 1.5 }}>
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
                       {card.prompt}
                     </div>
                   </button>

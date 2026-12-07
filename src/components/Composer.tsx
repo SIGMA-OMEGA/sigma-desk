@@ -2183,10 +2183,10 @@ export const Composer: React.FC<ComposerProps> = ({
                       height: 24,
                       padding: '0 8px',
                       borderRadius: 6,
-                      border: '1px solid #cbd5e1',
-                      background: '#ffffff',
+                      border: '1px solid var(--border-card)',
+                      background: 'var(--bg-elevated)',
                       fontSize: 12,
-                      color: '#111827',
+                      color: 'var(--text-primary)',
                       fontWeight: 500,
                       maxWidth: 210,
                     }}
@@ -2206,10 +2206,10 @@ export const Composer: React.FC<ComposerProps> = ({
                       height: 24,
                       padding: '0 6px',
                       borderRadius: 6,
-                      border: '1px solid #cbd5e1',
-                      background: '#ffffff',
+                      border: '1px solid var(--border-card)',
+                      background: 'var(--bg-elevated)',
                       fontSize: 11.8,
-                      color: '#374151',
+                      color: 'var(--text-primary)',
                     }}
                     title="自动画幅会按提示词中的比例或场景（如 16:9、竖版海报、头像）自动匹配"
                   >
@@ -2239,10 +2239,10 @@ export const Composer: React.FC<ComposerProps> = ({
                         height: 24,
                         padding: '0 6px',
                         borderRadius: 6,
-                        border: '1px solid #cbd5e1',
-                        background: '#ffffff',
+                        border: '1px solid var(--border-card)',
+                        background: 'var(--bg-elevated)',
                         fontSize: 11.8,
-                        color: '#374151',
+                        color: 'var(--text-primary)',
                       }}
                       title="视频时长"
                     >
@@ -2280,9 +2280,9 @@ export const Composer: React.FC<ComposerProps> = ({
                   height: 24,
                   padding: '0 8px',
                   borderRadius: 6,
-                  border: '1px solid #cbd5e1',
-                  background: '#ffffff',
-                  color: '#374151',
+                  border: '1px solid var(--border-card)',
+                  background: 'var(--bg-elevated)',
+                  color: 'var(--text-secondary)',
                   fontSize: 11.5,
                   cursor: 'pointer',
                 }}

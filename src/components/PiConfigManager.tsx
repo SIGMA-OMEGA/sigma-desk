@@ -1870,8 +1870,8 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                   gap: 4,
                   padding: 4,
                   borderRadius: 10,
-                  background: '#f3f4f6',
-                  border: '1px solid #e5e7eb',
+                  background: 'var(--bg-subtle)',
+                  border: '1px solid var(--border-card)',
                   marginBottom: 14,
                 }}
               >
@@ -1909,8 +1909,8 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                         cursor: 'pointer',
                         fontSize: 12.5,
                         fontWeight: active ? 600 : 500,
-                        background: active ? '#ffffff' : 'transparent',
-                        color: active ? '#111827' : '#6b7280',
+                        background: active ? 'var(--bg-elevated)' : 'transparent',
+                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                         boxShadow: active ? '0 1px 2px rgba(15, 23, 42, 0.08)' : 'none',
                         transition: 'all 0.12s ease',
                       }}
@@ -1923,8 +1923,8 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                             fontSize: 11,
                             padding: '0 5px',
                             borderRadius: 999,
-                            background: active ? '#eff6ff' : '#e5e7eb',
-                            color: active ? '#2563eb' : '#4b5563',
+                            background: active ? 'var(--accent-blue-soft)' : 'var(--bg-hover)',
+                            color: active ? 'var(--accent-blue)' : 'var(--text-secondary)',
                           }}
                         >
                           {tab.count}
@@ -2286,8 +2286,8 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                         marginTop: 10,
                         padding: '8px 12px',
                         borderRadius: 8,
-                        background: '#ffffff',
-                        border: '1px solid #dbeafe',
+                        background: 'var(--bg-elevated)',
+                        border: '1px solid var(--border-focus)',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',

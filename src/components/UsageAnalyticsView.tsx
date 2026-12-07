@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   RefreshCw,
   Cpu,
@@ -13,6 +14,7 @@ import {
   X,
   Image as ImageIcon,
   Layers,
+  GripVertical,
 } from 'lucide-react';
 import { CliProviderIcon } from './CliProviderIcons';
 import { convertBucketCost, formatMoney, resolveUsageDisplay } from '../usage-display';
@@ -130,6 +132,57 @@ function formatResetCountdown(resetsAt?: number): string {
 const cachedReportsByRange: Partial<Record<UsageTimeRange, UsageAnalyticsReport>> = {};
 let cachedCliQuotasList: CliQuotaItem[] | null = null;
 
+const QUOTA_ORDER_STORAGE_KEY = 'pi_desk_usage_quota_order_v1';
+
+function loadSavedQuotaOrder(): string[] {
+  try {
+    const raw = window.localStorage.getItem(QUOTA_ORDER_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveQuotaOrder(order: string[]): void {
+  try {
+    window.localStorage.setItem(QUOTA_ORDER_STORAGE_KEY, JSON.stringify(order));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function applyQuotaOrder(items: CliQuotaItem[], savedOrder: string[]): CliQuotaItem[] {
+  if (savedOrder.length === 0 || items.length <= 1) return items;
+  const byId = new Map(items.map((item) => [item.engineId, item]));
+  const result: CliQuotaItem[] = [];
+  const seen = new Set<string>();
+  for (const id of savedOrder) {
+    const match = byId.get(id);
+    if (match && !seen.has(id)) {
+      result.push(match);
+      seen.add(id);
+    }
+  }
+  for (const item of items) {
+    if (!seen.has(item.engineId)) {
+      result.push(item);
+    }
+  }
+  return result;
+}
+
+interface QuotaDragState {
+  engineId: string;
+  currentClientX: number;
+  currentClientY: number;
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+}
+
 interface RefreshFeedback {
   tone: 'success' | 'warning' | 'error';
   text: string;
@@ -154,6 +207,19 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
     () => cachedReportsByRange.all ?? null
   );
   const [cliQuotas, setCliQuotas] = useState<CliQuotaItem[]>(() => cachedCliQuotasList ?? []);
+  const [quotaOrder, setQuotaOrder] = useState<string[]>(() => loadSavedQuotaOrder());
+  const [quotaDrag, setQuotaDrag] = useState<QuotaDragState | null>(null);
+  const quotaCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const quotaHoldTimerRef = useRef<number | null>(null);
+  const quotaPendingPressRef = useRef<{
+    engineId: string;
+    startX: number;
+    startY: number;
+    rect: DOMRect;
+  } | null>(null);
+  const quotaDragRef = useRef<QuotaDragState | null>(null);
+  const orderedQuotaIdsRef = useRef<string[]>([]);
+  const lastQuotaSwapRef = useRef<{ targetId: string; at: number } | null>(null);
   const [loading, setLoading] = useState(() => !cachedReportsByRange.all);
   const [refreshing, setRefreshing] = useState(false);
   const [quotasRefreshing, setQuotasRefreshing] = useState(false);
@@ -181,6 +247,244 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
   // Inline exchange rate editor state
   const [editingRate, setEditingRate] = useState(false);
   const [rateDraft, setRateDraft] = useState('');
+
+  const orderedCliQuotas = useMemo(
+    () => applyQuotaOrder(cliQuotas, quotaOrder),
+    [cliQuotas, quotaOrder]
+  );
+  orderedQuotaIdsRef.current = orderedCliQuotas.map((item) => item.engineId);
+
+  const finishQuotaDrag = () => {
+    if (quotaHoldTimerRef.current !== null) {
+      window.clearTimeout(quotaHoldTimerRef.current);
+      quotaHoldTimerRef.current = null;
+    }
+    quotaPendingPressRef.current = null;
+    lastQuotaSwapRef.current = null;
+    if (quotaDragRef.current) {
+      quotaDragRef.current = null;
+      setQuotaDrag(null);
+      document.body.classList.remove('is-dragging-quota-card');
+    }
+  };
+
+  const activateQuotaDrag = (engineId: string, clientX: number, clientY: number, rect: DOMRect) => {
+    quotaPendingPressRef.current = null;
+    if (quotaHoldTimerRef.current !== null) {
+      window.clearTimeout(quotaHoldTimerRef.current);
+      quotaHoldTimerRef.current = null;
+    }
+    window.getSelection()?.removeAllRanges();
+    const nextDrag: QuotaDragState = {
+      engineId,
+      currentClientX: clientX,
+      currentClientY: clientY,
+      offsetX: clientX - rect.left,
+      offsetY: clientY - rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    quotaDragRef.current = nextDrag;
+    setQuotaDrag(nextDrag);
+    document.body.classList.add('is-dragging-quota-card');
+  };
+
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const pending = quotaPendingPressRef.current;
+      if (pending && !quotaDragRef.current) {
+        const dist = Math.hypot(e.clientX - pending.startX, e.clientY - pending.startY);
+        if (dist > 8) {
+          if (quotaHoldTimerRef.current !== null) {
+            window.clearTimeout(quotaHoldTimerRef.current);
+            quotaHoldTimerRef.current = null;
+          }
+          quotaPendingPressRef.current = null;
+        }
+        return;
+      }
+
+      const active = quotaDragRef.current;
+      if (!active) return;
+
+      const updated: QuotaDragState = {
+        ...active,
+        currentClientX: e.clientX,
+        currentClientY: e.clientY,
+      };
+      quotaDragRef.current = updated;
+      setQuotaDrag(updated);
+
+      const now = Date.now();
+      for (const [candidateId, el] of quotaCardRefs.current.entries()) {
+        if (candidateId === active.engineId) continue;
+        const rect = el.getBoundingClientRect();
+        if (
+          e.clientX >= rect.left &&
+          e.clientX <= rect.right &&
+          e.clientY >= rect.top &&
+          e.clientY <= rect.bottom
+        ) {
+          const lastSwap = lastQuotaSwapRef.current;
+          if (lastSwap && lastSwap.targetId === candidateId && now - lastSwap.at < 200) {
+            break;
+          }
+          const ids = [...orderedQuotaIdsRef.current];
+          const fromIdx = ids.indexOf(active.engineId);
+          const toIdx = ids.indexOf(candidateId);
+          if (fromIdx !== -1 && toIdx !== -1 && fromIdx !== toIdx) {
+            ids.splice(fromIdx, 1);
+            ids.splice(toIdx, 0, active.engineId);
+            orderedQuotaIdsRef.current = ids;
+            lastQuotaSwapRef.current = { targetId: candidateId, at: now };
+            setQuotaOrder(ids);
+            saveQuotaOrder(ids);
+          }
+          break;
+        }
+      }
+    };
+
+    const onPointerUpOrCancel = () => {
+      finishQuotaDrag();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && (quotaDragRef.current || quotaPendingPressRef.current)) {
+        finishQuotaDrag();
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUpOrCancel);
+    window.addEventListener('pointercancel', onPointerUpOrCancel);
+    window.addEventListener('blur', onPointerUpOrCancel);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUpOrCancel);
+      window.removeEventListener('pointercancel', onPointerUpOrCancel);
+      window.removeEventListener('blur', onPointerUpOrCancel);
+      window.removeEventListener('keydown', onKeyDown);
+      finishQuotaDrag();
+    };
+  }, []);
+
+  const handleQuotaCardPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    engineId: string
+  ) => {
+    if (e.button !== 0 || orderedCliQuotas.length <= 1) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, textarea, select')) return;
+
+    const cardEl = quotaCardRefs.current.get(engineId);
+    if (!cardEl) return;
+    const rect = cardEl.getBoundingClientRect();
+
+    if (target?.closest('.usage-quota-drag-handle')) {
+      e.preventDefault();
+      activateQuotaDrag(engineId, e.clientX, e.clientY, rect);
+      return;
+    }
+
+    quotaPendingPressRef.current = {
+      engineId,
+      startX: e.clientX,
+      startY: e.clientY,
+      rect,
+    };
+    if (quotaHoldTimerRef.current !== null) {
+      window.clearTimeout(quotaHoldTimerRef.current);
+    }
+    quotaHoldTimerRef.current = window.setTimeout(() => {
+      const pending = quotaPendingPressRef.current;
+      if (!pending || pending.engineId !== engineId) return;
+      const latestRect = quotaCardRefs.current.get(engineId)?.getBoundingClientRect() ?? pending.rect;
+      activateQuotaDrag(engineId, pending.startX, pending.startY, latestRect);
+    }, 160);
+  };
+
+  const renderQuotaCardContent = (item: CliQuotaItem, showGrip: boolean) => (
+    <>
+      <div className="usage-quota-head">
+        <div className="usage-quota-brand">
+          <CliProviderIcon presetId={item.presetId} size={16} />
+          <strong>{item.displayName}</strong>
+          {item.planLabel && <span className="usage-quota-pill">{item.planLabel}</span>}
+        </div>
+        <div className="usage-quota-head-right">
+          <span className="usage-quota-source">
+            {quotasRefreshing && (item.presetId === 'codex' || item.engineId === 'codex')
+              ? '查询实时配额中…'
+              : item.status === 'available'
+                ? `${item.sourceLabel || '实时配额'}${item.updatedAt ? ` · ${formatRelativeTime(item.updatedAt)}` : ''}`
+                : item.status === 'waiting'
+                  ? '待同步'
+                  : '仅本地统计'}
+          </span>
+          {showGrip && (
+            <span className="usage-quota-drag-handle" aria-hidden="true" title="长按卡片或拖动此处调整顺序">
+              <GripVertical size={13} />
+            </span>
+          )}
+        </div>
+      </div>
+
+      {item.status === 'available' && item.windows.length > 0 ? (
+        <div className="usage-quota-windows">
+          {item.windows.map((win) => {
+            const barColor =
+              win.remainingPercent > 40
+                ? '#2563eb'
+                : win.remainingPercent > 15
+                  ? '#d97706'
+                  : '#dc2626';
+            const resetText = formatResetCountdown(win.resetsAt);
+            return (
+              <div key={win.id} className="usage-quota-win-row">
+                <div className="usage-quota-win-meta">
+                  <span>{win.label}</span>
+                  <span className="usage-quota-win-pct" style={{ color: barColor }}>
+                    剩余 {win.remainingPercent}%
+                  </span>
+                </div>
+                <div className="usage-quota-bar-track">
+                  <div
+                    className="usage-quota-bar-fill"
+                    style={{ width: `${win.remainingPercent}%`, background: barColor }}
+                  />
+                </div>
+                {resetText && <div className="usage-quota-reset">{resetText}</div>}
+              </div>
+            );
+          })}
+          {item.creditsLabel && (
+            <div className="usage-quota-credits">{item.creditsLabel}</div>
+          )}
+          {item.syncError && (
+            <div className="usage-quota-sync-warn">
+              <span>实时同步失败，当前展示{item.sourceLabel || '缓存'}</span>
+              <button
+                type="button"
+                className="usage-quota-retry-link"
+                disabled={refreshing}
+                onClick={() => void handleManualRefresh()}
+              >
+                重试
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="usage-quota-note">{item.note}</div>
+      )}
+    </>
+  );
+
+  const draggingQuotaItem = quotaDrag
+    ? orderedCliQuotas.find((item) => item.engineId === quotaDrag.engineId) ?? null
+    : null;
 
   const { displayCurrency, usdToCnyRate } = resolveUsageDisplay(settings);
 
@@ -615,10 +919,10 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
       </div>
 
       {/* CLI Remaining Quota & Rate-Limit Panel */}
-      {cliQuotas.length > 0 && (
+      {orderedCliQuotas.length > 0 && (
         <div className="codex-settings-section" style={{ marginTop: 18 }}>
           <div
-            className="codex-settings-section-title"
+            className="codex-settings-section-title usage-section-title-flat"
             style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
           >
             <span>CLI 剩余额度与配额窗口</span>
@@ -629,82 +933,37 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
               </span>
             )}
           </div>
-          <div className="usage-quota-grid">
-            {cliQuotas.map((item) => (
-              <div key={item.engineId} className="usage-quota-card">
-                <div className="usage-quota-head">
-                  <div className="usage-quota-brand">
-                    <CliProviderIcon presetId={item.presetId} size={16} />
-                    <strong>{item.displayName}</strong>
-                    {item.planLabel && <span className="usage-quota-pill">{item.planLabel}</span>}
+          <div className={`usage-quota-grid ${quotaDrag ? 'is-reordering' : ''}`}>
+            {orderedCliQuotas.map((item) => {
+              const isPlaceholder = quotaDrag?.engineId === item.engineId;
+              return (
+                <div
+                  key={item.engineId}
+                  ref={(el) => {
+                    if (el) quotaCardRefs.current.set(item.engineId, el);
+                    else quotaCardRefs.current.delete(item.engineId);
+                  }}
+                  className={`usage-quota-card ${
+                    orderedCliQuotas.length > 1 ? 'is-sortable' : ''
+                  } ${isPlaceholder ? 'is-drag-placeholder' : ''}`}
+                  onPointerDown={(e) => handleQuotaCardPointerDown(e, item.engineId)}
+                >
+                  <div className="usage-quota-card-inner">
+                    {renderQuotaCardContent(item, orderedCliQuotas.length > 1)}
                   </div>
-                  <span className="usage-quota-source">
-                    {quotasRefreshing && (item.presetId === 'codex' || item.engineId === 'codex')
-                      ? '查询实时配额中…'
-                      : item.status === 'available'
-                        ? `${item.sourceLabel || '实时配额'}${item.updatedAt ? ` · ${formatRelativeTime(item.updatedAt)}` : ''}`
-                        : item.status === 'waiting'
-                          ? '待同步'
-                          : '仅本地统计'}
-                  </span>
                 </div>
-
-                {item.status === 'available' && item.windows.length > 0 ? (
-                  <div className="usage-quota-windows">
-                    {item.windows.map((win) => {
-                      const barColor =
-                        win.remainingPercent > 40
-                          ? '#2563eb'
-                          : win.remainingPercent > 15
-                            ? '#d97706'
-                            : '#dc2626';
-                      const resetText = formatResetCountdown(win.resetsAt);
-                      return (
-                        <div key={win.id} className="usage-quota-win-row">
-                          <div className="usage-quota-win-meta">
-                            <span>{win.label}</span>
-                            <span className="usage-quota-win-pct" style={{ color: barColor }}>
-                              剩余 {win.remainingPercent}%
-                            </span>
-                          </div>
-                          <div className="usage-quota-bar-track">
-                            <div
-                              className="usage-quota-bar-fill"
-                              style={{ width: `${win.remainingPercent}%`, background: barColor }}
-                            />
-                          </div>
-                          {resetText && <div className="usage-quota-reset">{resetText}</div>}
-                        </div>
-                      );
-                    })}
-                    {item.creditsLabel && (
-                      <div className="usage-quota-credits">{item.creditsLabel}</div>
-                    )}
-                    {item.syncError && (
-                      <div className="usage-quota-sync-warn">
-                        <span>实时同步失败，当前展示{item.sourceLabel || '缓存'}</span>
-                        <button
-                          type="button"
-                          className="usage-quota-retry-link"
-                          disabled={refreshing}
-                          onClick={() => void handleManualRefresh()}
-                        >
-                          重试
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="usage-quota-note">{item.note}</div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
 
       <section className="codex-settings-section usage-overview" aria-labelledby="usage-overview-title">
-        <h2 id="usage-overview-title" className="codex-settings-section-title" style={{ margin: 0 }}>
+        <h2
+          id="usage-overview-title"
+          className="codex-settings-section-title usage-section-title-flat"
+          style={{ margin: 0 }}
+        >
           用量总览
         </h2>
         <div className="usage-overview-grid">
@@ -773,7 +1032,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
       {/* Section 1: Per-Provider Category Breakdown (Chat Tokens + Image Generation Unified) */}
       <div className="codex-settings-section">
         <div
-          className="codex-settings-section-title"
+          className="codex-settings-section-title usage-section-title-flat"
           style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
         >
           <span title={hasUnattributedTokens ? '这里只展示可归属到模型的用量，未归属的记录仍计入总览。' : undefined}>
@@ -1009,15 +1268,15 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                                   <div
                                     style={{
                                       fontSize: 11.5,
-                                      color: '#475569',
-                                      background: '#f8fafc',
-                                      border: '1px solid #e2e8f0',
+                                      color: 'var(--text-secondary)',
+                                      background: 'var(--bg-subtle)',
+                                      border: '1px solid var(--border-card)',
                                       borderRadius: 8,
                                       padding: '6px 10px',
                                       marginBottom: 8,
                                     }}
                                   >
-                                    <strong style={{ color: '#1e293b' }}>当前官网分段计价（每百万 Token）：</strong>
+                                    <strong style={{ color: 'var(--text-primary)' }}>当前官网分段计价（每百万 Token）：</strong>
                                     {m.officialPrice.tiers.map((t, ti) => {
                                       const sym = m.officialPrice!.currency === 'CNY' ? '¥' : '$';
                                       const bound =
@@ -1293,7 +1552,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
       {/* Section 2: Per-Project Breakdown (Refined Single-Card Flat Style) */}
       <div className="codex-settings-section">
         <div
-          className="codex-settings-section-title"
+          className="codex-settings-section-title usage-section-title-flat"
           style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
         >
           <span>按项目统计</span>
@@ -1503,6 +1762,23 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
           </div>
         </div>
       </div>
+      {quotaDrag &&
+        draggingQuotaItem &&
+        createPortal(
+          <div
+            className="usage-quota-card is-drag-floating"
+            style={{
+              width: quotaDrag.width,
+              minHeight: quotaDrag.height,
+              transform: `translate3d(${quotaDrag.currentClientX - quotaDrag.offsetX}px, ${quotaDrag.currentClientY - quotaDrag.offsetY}px, 0) scale(1.015)`,
+            }}
+          >
+            <div className="usage-quota-card-inner">
+              {renderQuotaCardContent(draggingQuotaItem, true)}
+            </div>
+          </div>,
+          document.body
+        )}
     </>
   );
 };
