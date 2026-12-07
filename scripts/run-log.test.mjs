@@ -58,11 +58,17 @@ test('retains streamed prose boundaries and removes an exact cumulative adapter 
   assert.equal(removeRunCommentaryEcho('正在检查。\n\n已找到原因。\n\n已修复。', message.steps), '已修复。');
   assert.equal(removeRunCommentaryEcho('正在检查。\n\n已找到原因。', message.steps), '');
   assert.equal(removeRunCommentaryEcho('已修复。', message.steps), '已修复。');
+
+  // Calling flushRunCommentary again with identical text must not duplicate the previous commentary
+  message.text = '已找到原因。';
+  flushRunCommentary(message);
+  assert.equal(message.text, '');
+  assert.equal(message.steps.filter((s) => s.kind === 'commentary').length, 2);
 });
 
 test('summarizes categories in first-seen order and retains in-progress and error flags', () => {
   assert.deepEqual(summarizeRunOperations([
     tool('a', 'read'), tool('b', 'read_file'), tool('c', 'Bash', 'error'),
-    tool('d', 'apply_patch'), tool('e', 'web-search', 'running'),
-  ]), { labels: ['读取文件', '运行命令', '编辑文件', '搜索网页'], running: 1, failed: 1 });
+    tool('d', 'apply_patch'), tool('e', 'web-search', 'running'), tool('f', 'codemode'),
+  ]), { labels: ['读取文件', '运行命令', '编辑文件', '搜索网页', '执行脚本'], running: 1, failed: 1 });
 });

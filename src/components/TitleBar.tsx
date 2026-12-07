@@ -3,11 +3,12 @@ import {
   ChevronLeft,
   ChevronRight,
   Minus,
-  PanelLeft,
   Square,
   Copy,
   X,
 } from 'lucide-react';
+import { CodexTooltip } from './CodexTooltip';
+import { PanelToggleIcon } from './PanelToggleIcon';
 
 interface TitleBarProps {
   sidebarOpen: boolean;
@@ -66,30 +67,37 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   return (
     <header className="titlebar drag-region">
       <div className="titlebar-left no-drag">
-        <button
-          className="titlebar-icon-btn"
-          onClick={onToggleSidebar}
-          title={sidebarOpen ? '隐藏侧边栏 (Ctrl+Shift+S)' : '显示侧边栏 (Ctrl+Shift+S)'}
+        <CodexTooltip
+          label={sidebarOpen ? '收起侧边栏' : '展开侧边栏'}
+          shortcut="Ctrl+Shift+S"
+          placement="bottom"
         >
-          <PanelLeft size={15} strokeWidth={1.8} />
-        </button>
+          <button
+            className="titlebar-icon-btn"
+            onClick={onToggleSidebar}
+          >
+            <PanelToggleIcon side="left" open={sidebarOpen} size={16} />
+          </button>
+        </CodexTooltip>
 
-        <button
-          className="titlebar-icon-btn"
-          onClick={onGoBack}
-          disabled={!canGoBack}
-          title="后退"
-        >
-          <ChevronLeft size={15} strokeWidth={1.8} />
-        </button>
-        <button
-          className="titlebar-icon-btn"
-          onClick={onGoForward}
-          disabled={!canGoForward}
-          title="前进"
-        >
-          <ChevronRight size={15} strokeWidth={1.8} />
-        </button>
+        <CodexTooltip label="后退" placement="bottom" disabled={!canGoBack}>
+          <button
+            className="titlebar-icon-btn"
+            onClick={onGoBack}
+            disabled={!canGoBack}
+          >
+            <ChevronLeft size={15} strokeWidth={1.8} />
+          </button>
+        </CodexTooltip>
+        <CodexTooltip label="前进" placement="bottom" disabled={!canGoForward}>
+          <button
+            className="titlebar-icon-btn"
+            onClick={onGoForward}
+            disabled={!canGoForward}
+          >
+            <ChevronRight size={15} strokeWidth={1.8} />
+          </button>
+        </CodexTooltip>
 
         <div className="titlebar-menu-group" ref={menuRef}>
           <button

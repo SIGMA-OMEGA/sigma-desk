@@ -15,8 +15,17 @@ import {
   Plus,
   Trash2,
   Mic,
+  Archive,
+  ArchiveRestore,
+  Search,
+  Info,
+  Folder,
+  ListFilter,
+  ChevronDown,
+  MoreHorizontal,
 } from 'lucide-react';
 import { ApprovalModePicker } from './ApprovalModePicker';
+import { CodexTooltip } from './CodexTooltip';
 import { PiConfigManager } from './PiConfigManager';
 import { PluginsView, type ExtensionTab } from './PluginsView';
 import { UsageAnalyticsView } from './UsageAnalyticsView';
@@ -24,6 +33,7 @@ import { MemoryPersonalizationPanel } from './MemoryPersonalizationPanel';
 import { BrowserSettingsPanel } from './BrowserSettingsPanel';
 import { CliProviderIcon } from './CliProviderIcons';
 import type { CodexSettingsTab } from './SettingsSidebar';
+import { STANDALONE_CONVERSATIONS_PROJECT_ID } from '../types/pi';
 import type {
   AgentTeamRoleModels,
   AppSettings,
@@ -60,6 +70,9 @@ interface SettingsViewProps {
     skillId: string,
     value: boolean | 'inherit'
   ) => Promise<void>;
+  onUnarchiveThread: (threadId: string) => Promise<void>;
+  onOpenArchivedThread: (threadId: string) => Promise<void>;
+  onDeleteThread: (threadId: string) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -219,9 +232,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSaveSettings,
   onRefreshSkills,
   onUpdateProjectSkillOverride,
+  onUnarchiveThread,
+  onOpenArchivedThread,
+  onDeleteThread,
   onNotify,
 }) => {
+  const [archivedSearch, setArchivedSearch] = useState('');
+  const [archivedTimeFilter, setArchivedTimeFilter] = useState<'all' | '7d' | '30d' | 'older'>('all');
+  const [archivedProjectFilter, setArchivedProjectFilter] = useState<string>('all');
+  const [archivedOpenMenu, setArchivedOpenMenu] = useState<string | null>(null);
   const [cliEngines, setCliEngines] = useState<CliEngineInfo[]>([]);
+
+  useEffect(() => {
+    if (!archivedOpenMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-archived-menu]')) return;
+      setArchivedOpenMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setArchivedOpenMenu(null);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [archivedOpenMenu]);
   const [checking, setChecking] = useState(false);
   const [promptDraft, setPromptDraft] = useState(settings.appendSystemPrompt);
   const [scannedSkills, setScannedSkills] = useState<DiscoveredExternalSkill[] | null>(null);
@@ -688,9 +726,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {enabledProviderOptions.length > 0 && (
                   <div className="codex-setting-row">
                     <div className="codex-setting-meta">
-                      <div className="codex-setting-title">新建对话默认 CLI</div>
+                      <div className="codex-setting-title">默认 CLI</div>
                       <div className="codex-setting-desc">
-                        新建会话时默认选中的代理引擎（对话中随时可在底部输入框切换）
+                        新聊天优先沿用输入框上次选择的 CLI；没有可用的最近选择时，使用此默认值。
                       </div>
                     </div>
                     <div className="codex-setting-control">
@@ -704,7 +742,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             enabledProviderOptions.find((p) => p.id === nextId)?.displayName || nextId;
                           void patchAndNotify(
                             { defaultEngine: nextId },
-                            `新建对话默认 CLI 已切换为 ${label}`
+                            `默认 CLI 已切换为 ${label}`
                           );
                         }}
                       >
@@ -940,6 +978,83 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <p className="codex-settings-sub">管理新建对话的默认批准方式与网络自动恢复</p>
 
             <div className="codex-settings-section">
+              <div className="codex-settings-section-title">输入框</div>
+
+              <div className="codex-setting-row">
+                <div className="codex-setting-meta">
+                  <div className="codex-setting-title">排队消息</div>
+                  <div className="codex-setting-desc">
+                    配置在智能体运行中发送追问消息的方式
+                  </div>
+                  <div className="codex-setting-sub-hint">
+                    <span>键盘快捷键</span>
+                    <CodexTooltip
+                      label="运行中默认按此处设定发送；Shift+Enter 始终换行，Esc 中止当前运行"
+                      placement="right"
+                    >
+                      <button type="button" className="codex-info-icon-btn">
+                        <Info size={13} strokeWidth={1.8} />
+                      </button>
+                    </CodexTooltip>
+                  </div>
+                </div>
+                <div className="codex-setting-control">
+                  <div className="appearance-segmented" role="radiogroup" aria-label="排队消息方式">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={(settings.queuedMessageMode ?? 'steer') === 'queue'}
+                      className={(settings.queuedMessageMode ?? 'steer') === 'queue' ? 'active' : ''}
+                      onClick={() => patchAndNotify({ queuedMessageMode: 'queue' })}
+                    >
+                      排队
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={(settings.queuedMessageMode ?? 'steer') === 'steer'}
+                      className={(settings.queuedMessageMode ?? 'steer') === 'steer' ? 'active' : ''}
+                      onClick={() => patchAndNotify({ queuedMessageMode: 'steer' })}
+                    >
+                      立即发送
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="codex-setting-row">
+                <div className="codex-setting-meta">
+                  <div className="codex-setting-title">发送消息</div>
+                  <div className="codex-setting-desc">
+                    选择在聊天输入框中发送消息的按键
+                  </div>
+                </div>
+                <div className="codex-setting-control">
+                  <div className="appearance-segmented" role="radiogroup" aria-label="发送消息按键">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={(settings.sendMessageShortcut ?? 'enter') === 'enter'}
+                      className={(settings.sendMessageShortcut ?? 'enter') === 'enter' ? 'active' : ''}
+                      onClick={() => patchAndNotify({ sendMessageShortcut: 'enter' })}
+                    >
+                      Enter
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={(settings.sendMessageShortcut ?? 'enter') === 'ctrl+enter'}
+                      className={(settings.sendMessageShortcut ?? 'enter') === 'ctrl+enter' ? 'active' : ''}
+                      onClick={() => patchAndNotify({ sendMessageShortcut: 'ctrl+enter' })}
+                    >
+                      Ctrl+Enter
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="codex-settings-section">
               <div className="codex-settings-section-title">对话与执行</div>
 
               <div className="codex-setting-row">
@@ -979,39 +1094,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     默认使用内置本地离线 Paraformer-zh 实时流式模型，也可切换为外部语音转写 API（Whisper / SenseVoice）
                   </div>
                 </div>
-                <div className="codex-setting-control" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {(
-                    [
-                      { k: 'local-paraformer', label: '本地离线模型' },
-                      { k: 'api', label: '语音转写 API' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.k}
-                      type="button"
-                      className={`tab-pill ${voiceEngineDraft === opt.k ? 'active' : ''}`}
-                      style={{
-                        border:
-                          voiceEngineDraft === opt.k ? '1px solid #bfdbfe' : '1px solid #e8eaef',
-                        background: voiceEngineDraft === opt.k ? '#eff6ff' : '#f8f9fb',
-                        color: voiceEngineDraft === opt.k ? '#2563eb' : '#5c6370',
-                      }}
-                      onClick={() => {
-                        setVoiceEngineDraft(opt.k);
-                        void patchAndNotify(
-                          {
-                            voice: {
-                              ...(settings.voice ?? {}),
-                              sttEngine: opt.k,
+                <div className="codex-setting-control">
+                  <div className="appearance-segmented" role="radiogroup" aria-label="语音识别引擎">
+                    {(
+                      [
+                        { k: 'local-paraformer', label: '本地离线模型' },
+                        { k: 'api', label: '语音转写 API' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.k}
+                        type="button"
+                        role="radio"
+                        aria-checked={voiceEngineDraft === opt.k}
+                        className={voiceEngineDraft === opt.k ? 'active' : ''}
+                        onClick={() => {
+                          setVoiceEngineDraft(opt.k);
+                          void patchAndNotify(
+                            {
+                              voice: {
+                                ...(settings.voice ?? {}),
+                                sttEngine: opt.k,
+                              },
                             },
-                          },
-                          `语音识别引擎已切换为：${opt.label}`
-                        );
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+                            `语音识别引擎已切换为：${opt.label}`
+                          );
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
@@ -1653,6 +1766,325 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </>
         )}
 
+        {activeTab === 'archived' && (() => {
+          const projectNameById = new Map(projects.map((p) => [p.id, p.name]));
+          projectNameById.set(STANDALONE_CONVERSATIONS_PROJECT_ID, '对话');
+          const allArchived = threads
+            .filter((t) => Boolean(t.archived))
+            .sort((a, b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt));
+
+          const archivedProjectOptions = Array.from(
+            new Set(allArchived.map((t) => t.projectId))
+          ).map((pid) => ({
+            id: pid,
+            name: projectNameById.get(pid) ?? '已移除的项目',
+          }));
+
+          const activeProjectFilter =
+            archivedProjectFilter === 'all' ||
+            archivedProjectOptions.some((p) => p.id === archivedProjectFilter)
+              ? archivedProjectFilter
+              : 'all';
+
+          const now = Date.now();
+          const dayMs = 24 * 60 * 60 * 1000;
+          const aq = archivedSearch.trim().toLowerCase();
+          const filteredArchived = allArchived.filter((t) => {
+            if (activeProjectFilter !== 'all' && t.projectId !== activeProjectFilter) {
+              return false;
+            }
+            const ts = t.archivedAt ?? t.updatedAt;
+            if (archivedTimeFilter === '7d' && now - ts > 7 * dayMs) return false;
+            if (archivedTimeFilter === '30d' && now - ts > 30 * dayMs) return false;
+            if (archivedTimeFilter === 'older' && now - ts <= 30 * dayMs) return false;
+            if (aq) {
+              const pName = projectNameById.get(t.projectId) ?? '';
+              return (
+                t.title.toLowerCase().includes(aq) || pName.toLowerCase().includes(aq)
+              );
+            }
+            return true;
+          });
+
+          const groupedByProject: Array<{
+            projectId: string;
+            projectName: string;
+            items: ThreadItem[];
+          }> = [];
+          const groupIndexMap = new Map<string, number>();
+          for (const t of filteredArchived) {
+            const existingIdx = groupIndexMap.get(t.projectId);
+            if (existingIdx !== undefined) {
+              groupedByProject[existingIdx].items.push(t);
+            } else {
+              groupIndexMap.set(t.projectId, groupedByProject.length);
+              groupedByProject.push({
+                projectId: t.projectId,
+                projectName: projectNameById.get(t.projectId) ?? '已移除的项目',
+                items: [t],
+              });
+            }
+          }
+
+          const TIME_FILTER_OPTIONS: Array<{
+            value: 'all' | '7d' | '30d' | 'older';
+            label: string;
+          }> = [
+            { value: 'all', label: '全部聊天' },
+            { value: '7d', label: '近 7 天' },
+            { value: '30d', label: '近 30 天' },
+            { value: 'older', label: '30 天前' },
+          ];
+          const currentTimeLabel =
+            TIME_FILTER_OPTIONS.find((o) => o.value === archivedTimeFilter)?.label ?? '全部聊天';
+          const currentProjectLabel =
+            activeProjectFilter === 'all'
+              ? '所有项目'
+              : archivedProjectOptions.find((p) => p.id === activeProjectFilter)?.name ?? '所有项目';
+
+          const formatArchivedDateTime = (ts?: number) => {
+            if (!ts) return '';
+            const d = new Date(ts);
+            const y = d.getFullYear();
+            const m = d.getMonth() + 1;
+            const day = d.getDate();
+            const hh = String(d.getHours()).padStart(2, '0');
+            const mm = String(d.getMinutes()).padStart(2, '0');
+            return `${y}年${m}月${day}日，${hh}:${mm}`;
+          };
+
+          return (
+            <>
+              <h1 className="codex-settings-h1">已归档的聊天</h1>
+              <p className="codex-settings-sub">
+                查找已归档的聊天，并恢复你想继续使用的聊天
+              </p>
+
+              <div className="codex-archived-toolbar">
+                <div className="codex-archived-search-pill">
+                  <Search size={14.5} color="#8b92a1" strokeWidth={1.85} />
+                  <input
+                    value={archivedSearch}
+                    onChange={(e) => setArchivedSearch(e.target.value)}
+                    placeholder="搜索已归档的聊天"
+                  />
+                  {archivedSearch && (
+                    <button
+                      type="button"
+                      className="icon-btn-sm"
+                      style={{ width: 20, height: 20 }}
+                      onClick={() => setArchivedSearch('')}
+                      aria-label="清空搜索"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+
+                <div className="codex-archived-filter-wrap" data-archived-menu>
+                  <button
+                    type="button"
+                    className={`codex-archived-filter-pill ${archivedOpenMenu === 'time' ? 'open' : ''}`}
+                    onClick={() =>
+                      setArchivedOpenMenu((cur) => (cur === 'time' ? null : 'time'))
+                    }
+                  >
+                    <ListFilter size={14} strokeWidth={1.8} />
+                    <span>{currentTimeLabel}</span>
+                    <ChevronDown size={13.5} strokeWidth={1.8} className="codex-archived-caret" />
+                  </button>
+                  {archivedOpenMenu === 'time' && (
+                    <div className="codex-archived-dropdown">
+                      {TIME_FILTER_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          className={`codex-archived-dropdown-item ${
+                            archivedTimeFilter === opt.value ? 'active' : ''
+                          }`}
+                          onClick={() => {
+                            setArchivedTimeFilter(opt.value);
+                            setArchivedOpenMenu(null);
+                          }}
+                        >
+                          <span>{opt.label}</span>
+                          {archivedTimeFilter === opt.value && <Check size={13} />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="codex-archived-filter-wrap" data-archived-menu>
+                  <button
+                    type="button"
+                    className={`codex-archived-filter-pill ${archivedOpenMenu === 'project' ? 'open' : ''}`}
+                    onClick={() =>
+                      setArchivedOpenMenu((cur) => (cur === 'project' ? null : 'project'))
+                    }
+                  >
+                    <Folder size={14} strokeWidth={1.8} />
+                    <span className="codex-archived-filter-label">{currentProjectLabel}</span>
+                    <ChevronDown size={13.5} strokeWidth={1.8} className="codex-archived-caret" />
+                  </button>
+                  {archivedOpenMenu === 'project' && (
+                    <div className="codex-archived-dropdown">
+                      <button
+                        type="button"
+                        className={`codex-archived-dropdown-item ${
+                          activeProjectFilter === 'all' ? 'active' : ''
+                        }`}
+                        onClick={() => {
+                          setArchivedProjectFilter('all');
+                          setArchivedOpenMenu(null);
+                        }}
+                      >
+                        <span>所有项目</span>
+                        {activeProjectFilter === 'all' && <Check size={13} />}
+                      </button>
+                      {archivedProjectOptions.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`codex-archived-dropdown-item ${
+                            activeProjectFilter === opt.id ? 'active' : ''
+                          }`}
+                          onClick={() => {
+                            setArchivedProjectFilter(opt.id);
+                            setArchivedOpenMenu(null);
+                          }}
+                        >
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {opt.name}
+                          </span>
+                          {activeProjectFilter === opt.id && <Check size={13} />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {allArchived.length === 0 ? (
+                <div className="codex-archived-empty">
+                  <div className="codex-archived-empty-icon">
+                    <Archive size={20} strokeWidth={1.65} />
+                  </div>
+                  <div className="codex-archived-empty-title">暂无已归档的聊天</div>
+                  <div className="codex-archived-empty-desc">
+                    在左侧边栏悬停会话并点击归档图标，或按 Ctrl+Shift+A，即可将不常用的聊天收纳到这里
+                  </div>
+                </div>
+              ) : groupedByProject.length === 0 ? (
+                <div className="codex-archived-empty">
+                  <div className="codex-archived-empty-title">未找到匹配的归档聊天</div>
+                  <div className="codex-archived-empty-desc">尝试调整搜索关键词或筛选条件</div>
+                </div>
+              ) : (
+                <div className="codex-archived-groups">
+                  {groupedByProject.map((group) => {
+                    const menuKey = `group:${group.projectId}`;
+                    return (
+                      <div className="codex-archived-group" key={group.projectId}>
+                        <div className="codex-archived-group-head">
+                          <div className="codex-archived-group-title">
+                            <Folder size={15} strokeWidth={1.75} />
+                            <span>{group.projectName}</span>
+                          </div>
+                          <div className="codex-archived-group-right" data-archived-menu>
+                            <span className="codex-archived-group-count">
+                              {group.items.length} 个聊天
+                            </span>
+                            <button
+                              type="button"
+                              className="icon-btn-sm"
+                              style={{ width: 26, height: 26 }}
+                              onClick={() =>
+                                setArchivedOpenMenu((cur) => (cur === menuKey ? null : menuKey))
+                              }
+                              aria-label="项目归档批量操作"
+                            >
+                              <MoreHorizontal size={15} />
+                            </button>
+                            {archivedOpenMenu === menuKey && (
+                              <div className="codex-archived-dropdown">
+                                <button
+                                  type="button"
+                                  className="codex-archived-dropdown-item"
+                                  onClick={async () => {
+                                    setArchivedOpenMenu(null);
+                                    for (const item of group.items) {
+                                      await onUnarchiveThread(item.id);
+                                    }
+                                  }}
+                                >
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                                    <ArchiveRestore size={13.5} />
+                                    <span>全部取消归档</span>
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="codex-archived-dropdown-item danger"
+                                  onClick={async () => {
+                                    setArchivedOpenMenu(null);
+                                    for (const item of group.items) {
+                                      await onDeleteThread(item.id);
+                                    }
+                                  }}
+                                >
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                                    <Trash2 size={13.5} />
+                                    <span>删除全部已归档</span>
+                                  </span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="codex-archived-group-rows">
+                          {group.items.map((t) => (
+                            <div className="codex-archived-row" key={t.id}>
+                              <div
+                                className="codex-archived-row-main clickable"
+                                onClick={() => void onOpenArchivedThread(t.id)}
+                                title="点击恢复并打开该聊天"
+                              >
+                                <div className="codex-archived-row-title">{t.title}</div>
+                                <div className="codex-archived-row-date">
+                                  {formatArchivedDateTime(t.updatedAt)}
+                                </div>
+                              </div>
+
+                              <div className="codex-archived-row-actions">
+                                <button
+                                  type="button"
+                                  className="codex-archived-btn-restore"
+                                  onClick={() => void onUnarchiveThread(t.id)}
+                                >
+                                  取消归档
+                                </button>
+                                <button
+                                  type="button"
+                                  className="codex-archived-btn-delete"
+                                  onClick={() => void onDeleteThread(t.id)}
+                                >
+                                  删除
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          );
+        })()}
+
         {activeTab === 'storage' && (
           <>
             <h1 className="codex-settings-h1">设备存储</h1>
@@ -1682,7 +2114,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
                 <div className="codex-setting-control">
-                  <span className="codex-setting-value">{threads.length} 个会话文件</span>
+                  <span className="codex-setting-value">
+                    {threads.filter((t) => !t.archived).length} 个活跃 ·{' '}
+                    {threads.filter((t) => Boolean(t.archived)).length} 个已归档
+                  </span>
                 </div>
               </div>
             </div>

@@ -13,7 +13,6 @@ import {
   Globe,
   Image as ImageIcon,
   MoreHorizontal,
-  PanelRight,
   Play,
   Plus,
   RefreshCw,
@@ -24,6 +23,8 @@ import {
 } from 'lucide-react';
 import { dragImage, imageFileName, type LightboxImageItem } from '../image-actions';
 import { useImageContextMenu } from './ImageContextMenu';
+import { CodexTooltip } from './CodexTooltip';
+import { PanelToggleIcon } from './PanelToggleIcon';
 import type {
   GitChangedFile,
   PiRuntimeStatus,
@@ -41,6 +42,7 @@ interface RightPanelProps {
   ref?: React.Ref<RightPanelHandle>;
   open: boolean;
   width: number;
+  isResizing?: boolean;
   expanded: boolean;
   onToggleExpand: () => void;
   activeTab: RightPanelTab;
@@ -268,6 +270,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   ref,
   open,
   width,
+  isResizing = false,
   expanded,
   onToggleExpand,
   activeTab,
@@ -451,7 +454,31 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       .slice(0, 8);
   }, [flatWorkspaceFiles, searchInput]);
 
-  if (!open) return null;
+  const [rendered, setRendered] = useState(open);
+  const [visible, setVisible] = useState(open);
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      let raf2 = 0;
+      const raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => {
+          setVisible(true);
+        });
+      });
+      return () => {
+        window.cancelAnimationFrame(raf1);
+        window.cancelAnimationFrame(raf2);
+      };
+    }
+    setVisible(false);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+
+  if (!rendered) return null;
   const currentImage = currentTab.kind === 'image' ? currentTab.image : undefined;
 
   const updateCurrentTab = (patch: Partial<BrowserTab>) => {
@@ -654,12 +681,19 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
     </svg>
   );
 
-  const panelStyle: React.CSSProperties = expanded
-    ? { width: '100%', maxWidth: '100%' }
-    : { width };
+  const panelStyle: React.CSSProperties | undefined = !visible
+    ? undefined
+    : expanded
+      ? { width: '100%', maxWidth: '100%' }
+      : { width };
 
   return (
-    <aside className={`right-drawer codex-browser-drawer ${expanded ? 'expanded full-view' : ''}`} style={panelStyle}>
+    <aside
+      className={`right-drawer codex-browser-drawer ${expanded ? 'expanded full-view' : ''} ${
+        visible ? '' : 'collapsed'
+      } ${isResizing ? 'resizing' : ''}`}
+      style={panelStyle}
+    >
       {/* Browser-style Top Tab Bar (Codex Screenshot 5) */}
       <div className="browser-tabbar">
         <div className="browser-tabs-strip">
@@ -718,14 +752,15 @@ const FullViewIcon: React.FC<{ active?: boolean }> = ({ active }) =>
             </div>
           </div>
 
-          <button
-            type="button"
-            className="browser-circle-btn active"
-            onClick={onClose}
-            title="收起右侧面板 (Ctrl+Shift+E)"
-          >
-            <PanelRight size={15} />
-          </button>
+          <CodexTooltip label="收起右侧面板" shortcut="Ctrl+Shift+E" placement="bottom">
+            <button
+              type="button"
+              className="browser-circle-btn active"
+              onClick={onClose}
+            >
+              <PanelToggleIcon side="right" open={visible} size={15} />
+            </button>
+          </CodexTooltip>
         </div>
       </div>
 

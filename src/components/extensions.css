@@ -1256,14 +1256,137 @@
 
 .ext-auth-hint {
   display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.ext-auth-hint svg { flex-shrink: 0; }
+
+.ext-plugin-enable .ext-control-row {
+  padding: 10px 0;
+  border-block: 1px solid var(--border-hairline);
+}
+
+.ext-plugin-enable .ext-control-row strong { color: var(--text-primary); }
+.ext-plugin-enable .ext-control-row small { color: var(--text-secondary); }
+
+.ext-connection {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: 11px;
+  background: var(--bg-subtle);
+}
+
+.ext-connection-head,
+.ext-connection-actions,
+.ext-connection-feedback,
+.ext-device-code {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 8px 11px;
-  border-radius: 9px;
-  background: #eff6ff;
-  border: 1px solid #dbeafe;
-  color: #1d4ed8;
-  font-size: 12.4px;
+  gap: 7px 10px;
+}
+
+.ext-connection-head,
+.ext-device-code { justify-content: space-between; }
+
+.extensions-plugin-details .ext-connection-head h3,
+.extensions-plugin-details .ext-credential-section h3 {
+  margin: 0;
+  color: var(--text-primary);
+}
+
+.extensions-plugin-details .ext-connection > p.ext-connection-copy,
+.ext-connection-steps,
+.ext-connection-feedback,
+.ext-device-label {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ext-connection-steps { padding-inline-start: 18px; }
+
+.ext-connection-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.ext-connection-status::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.ext-connection-status[data-ready="true"]::before { background: var(--accent-green); }
+.ext-connection-feedback[data-status="error"] { color: var(--accent-red); }
+
+.ext-connection-actions .extensions-button,
+.ext-connection-feedback .extensions-button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.ext-connection-actions .ext-connection-secondary {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.ext-connection-actions .ext-connection-secondary:hover:not(:disabled),
+.ext-credential-toggle:hover { background: var(--bg-hover); }
+
+.ext-device-code {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-canvas);
+}
+
+.ext-device-code > div { min-width: 0; }
+.ext-device-code code {
+  color: var(--text-primary);
+  font: 600 14px var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.ext-credential-section { display: grid; gap: 8px; }
+.ext-credential-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  width: 100%;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  padding: 7px 8px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  text-align: start;
+  cursor: pointer;
+}
+
+.ext-credential-toggle > span { display: inline-flex; align-items: center; gap: 6px; }
+.ext-credential-toggle > span:last-child { color: var(--text-secondary); }
+.extensions-resource-list.ext-mcp-resources {
+  background: transparent;
+  border-color: var(--border-hairline);
 }
 
 .ext-env-box {

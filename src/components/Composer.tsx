@@ -24,6 +24,7 @@ import {
   Loader2,
   BookMarked,
   Scale,
+  MessageCircle,
 } from 'lucide-react';
 import { ExtensionUIDialog } from './ExtensionUIDialog';
 import { BrowserTargetPicker } from './BrowserTargetPicker';
@@ -34,6 +35,7 @@ import { useImageContextMenu } from './ImageContextMenu';
 import { dragImage } from '../image-actions';
 import { CliProviderIcon } from './CliProviderIcons';
 import { PluginBrandIcon } from './PluginBrandIcons';
+import { STANDALONE_CONVERSATIONS_PROJECT_ID } from '../types/pi';
 import { inferAspectRatioFromPrompt } from '../../electron/media-provider';
 import type {
   AgentEngine,
@@ -50,6 +52,8 @@ import type {
   PiSessionStats,
   PiSlashCommand,
   ProjectItem,
+  QueuedMessageMode,
+  SendMessageShortcut,
   ThreadTelemetry,
   VoiceSettings,
   VoiceSttEngine,
@@ -85,6 +89,8 @@ interface ComposerProps {
   availableThinkingLevels: string[];
   agentTeamEnabled?: boolean;
   onToggleAgentTeam?: (enabled: boolean) => void;
+  queuedMessageMode?: QueuedMessageMode;
+  sendMessageShortcut?: SendMessageShortcut;
   stats: PiSessionStats | null;
   telemetry?: ThreadTelemetry;
   turnCount?: number;
@@ -103,6 +109,7 @@ interface ComposerProps {
   queuedFollowUp: string[];
   pendingDialog: ExtensionUIDialogRequest | null;
   draftText: string;
+  focusSignal?: number;
   attachments: AttachmentItem[];
   setAttachments: React.Dispatch<React.SetStateAction<AttachmentItem[]>>;
   onDraftChange: (text: string) => void;
@@ -214,6 +221,8 @@ export const Composer: React.FC<ComposerProps> = ({
   availableThinkingLevels,
   agentTeamEnabled = false,
   onToggleAgentTeam,
+  queuedMessageMode = 'steer',
+  sendMessageShortcut = 'enter',
   stats,
   telemetry,
   turnCount = 0,
@@ -232,6 +241,7 @@ export const Composer: React.FC<ComposerProps> = ({
   queuedFollowUp,
   pendingDialog,
   draftText,
+  focusSignal = 0,
   attachments,
   setAttachments,
   onDraftChange,
@@ -299,8 +309,12 @@ export const Composer: React.FC<ComposerProps> = ({
   const onDraftChangeRef = useRef(onDraftChange);
   const onSendRef = useRef(onSend);
   const onNotifyRef = useRef(onNotify);
+  const streamSendMode: 'steer' | 'followUp' =
+    queuedMessageMode === 'queue' ? 'followUp' : 'steer';
+  const sendKeyLabel = sendMessageShortcut === 'ctrl+enter' ? 'Ctrl+Enter' : 'Enter';
   const isStreamingRef = useRef(isStreaming);
-  const streamSendModeRef = useRef<'steer' | 'followUp'>('steer');
+  const streamSendModeRef = useRef<'steer' | 'followUp'>(streamSendMode);
+  streamSendModeRef.current = streamSendMode;
   const prevStreamingRef = useRef(isStreaming);
   const lastSpokenReplyIdRef = useRef<string | null>(null);
 
@@ -1060,7 +1074,6 @@ export const Composer: React.FC<ComposerProps> = ({
     return source.find((p) => p.id === engine) ?? enabledProviders[0] ?? FALLBACK_PROVIDERS[0];
   }, [cliProviders, engine, enabledProviders]);
   const [modelSearch, setModelSearch] = useState('');
-  const [streamSendMode, setStreamSendMode] = useState<'steer' | 'followUp'>('steer');
   const [liveNow, setLiveNow] = useState(() => Date.now());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1085,6 +1098,17 @@ export const Composer: React.FC<ComposerProps> = ({
     el.style.height = '44px';
     el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
   }, [draftText]);
+
+  useEffect(() => {
+    if (!focusSignal) return;
+    const el = textareaRef.current;
+    if (!el) return;
+    requestAnimationFrame(() => {
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    });
+  }, [focusSignal]);
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
@@ -1609,7 +1633,12 @@ export const Composer: React.FC<ComposerProps> = ({
         return;
       }
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    const isSendTrigger =
+      sendMessageShortcut === 'ctrl+enter'
+        ? e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing
+        : e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing;
+
+    if (isSendTrigger) {
       e.preventDefault();
       submit();
     } else if (e.key === 'Tab' && slashSuggestions.length > 0) {
@@ -1940,16 +1969,45 @@ export const Composer: React.FC<ComposerProps> = ({
                   className={`composer-newchat-project-btn ${selectedProjectId ? 'chosen' : ''}`}
                   onClick={() => setOpenMenu(openMenu === 'project' ? null : 'project')}
                 >
-                  <Folder size={13} strokeWidth={1.8} />
+                  {selectedProjectId === STANDALONE_CONVERSATIONS_PROJECT_ID ? (
+                    <MessageCircle size={13} strokeWidth={1.8} />
+                  ) : (
+                    <Folder size={13} strokeWidth={1.8} />
+                  )}
                   <span>
-                    {projects.find((p) => p.id === selectedProjectId)?.name || '选择项目'}
+                    {selectedProjectId === STANDALONE_CONVERSATIONS_PROJECT_ID
+                      ? '独立对话'
+                      : projects.find((p) => p.id === selectedProjectId)?.name || '选择项目'}
                   </span>
                 </button>
 
                 {openMenu === 'project' && (
                   <div className="popover-card" style={{ left: 0, width: 256, padding: 6 }}>
                     <div style={{ fontSize: 11.5, color: '#8b92a1', padding: '4px 8px 6px 8px' }}>
-                      选择工作区项目
+                      选择对话范围
+                    </div>
+                    <button
+                      type="button"
+                      className="menu-item"
+                      onClick={() => {
+                        onSelectProject?.(STANDALONE_CONVERSATIONS_PROJECT_ID);
+                        setOpenMenu(null);
+                      }}
+                      title="无需绑定本地项目文件夹，直接发起独立对话"
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                        <MessageCircle size={13} color="#64748b" style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          独立对话（无项目）
+                        </span>
+                      </span>
+                      {selectedProjectId === STANDALONE_CONVERSATIONS_PROJECT_ID && (
+                        <Check size={14} color="#2563eb" style={{ flexShrink: 0 }} />
+                      )}
+                    </button>
+                    <div className="menu-divider" />
+                    <div style={{ fontSize: 11.5, color: '#8b92a1', padding: '2px 8px 5px 8px' }}>
+                      工作区项目
                     </div>
                     {projects.length === 0 ? (
                       <div style={{ fontSize: 12, color: '#8b92a1', padding: '8px 10px' }}>
@@ -2297,19 +2355,6 @@ export const Composer: React.FC<ComposerProps> = ({
                 value={permissionMode}
                 onChange={onChangePermissionMode}
               />
-
-              {isStreaming && (
-                <button
-                  className="composer-pill-btn"
-                  style={{ background: '#eff6ff', color: '#2563eb' }}
-                  onClick={() =>
-                    setStreamSendMode((m) => (m === 'steer' ? 'followUp' : 'steer'))
-                  }
-                  title="切换运行中发送行为：中途引导 vs 完成后追问"
-                >
-                  <span>{streamSendMode === 'steer' ? '运行中：中途引导' : '运行中：排队追问'}</span>
-                </button>
-              )}
             </div>
 
             <div className="composer-toolbar-right" style={{ position: 'relative' }}>
@@ -2835,10 +2880,12 @@ export const Composer: React.FC<ComposerProps> = ({
                   onClick={submit}
                   title={
                     voiceStatus === 'recording'
-                      ? '结束语音并立即发送 (Enter)'
+                      ? `结束语音并立即发送 (${sendKeyLabel})`
                       : isStreaming
-                        ? '发送引导/追问'
-                        : '发送 (Enter)'
+                        ? streamSendMode === 'steer'
+                          ? `立即发送引导 (${sendKeyLabel})`
+                          : `加入排队追问 (${sendKeyLabel})`
+                        : `发送 (${sendKeyLabel})`
                   }
                 >
                   <ArrowUp size={16} strokeWidth={2.2} />

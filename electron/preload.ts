@@ -8,6 +8,7 @@ const api = {
   windowClose: () => ipcRenderer.invoke('window:close'),
   windowIsMaximized: () => ipcRenderer.invoke('window:is-maximized'),
   checkForUpdates: () => ipcRenderer.invoke('app:check-for-updates'),
+  getAppVersion: () => ipcRenderer.invoke('app:get-version'),
   onWindowMaximizedChange: (cb: (maximized: boolean) => void) => {
     const listener = (_: unknown, maximized: boolean) => cb(maximized);
     ipcRenderer.on('window:maximized-changed', listener);
@@ -21,9 +22,10 @@ const api = {
     ipcRenderer.on('store:changed', listener);
     return () => ipcRenderer.removeListener('store:changed', listener);
   },
-  getUsageAnalytics: (range?: 'all' | '30d' | '7d' | 'today') =>
-    ipcRenderer.invoke('usage:get-report', { range: range ?? 'all' }),
-  getCliQuotas: () => ipcRenderer.invoke('usage:get-cli-quotas'),
+  getUsageAnalytics: (range?: 'all' | '30d' | '7d' | 'today', forceRefresh?: boolean) =>
+    ipcRenderer.invoke('usage:get-report', { range: range ?? 'all', forceRefresh }),
+  getCliQuotas: (forceRefresh?: boolean) =>
+    ipcRenderer.invoke('usage:get-cli-quotas', { forceRefresh }),
   updateOfficialPricing: (range: 'all' | '30d' | '7d' | 'today') =>
     ipcRenderer.invoke('usage:update-official-pricing', { range }),
   updateSettings: (patch: Record<string, any>) => ipcRenderer.invoke('settings:update', patch),
@@ -66,11 +68,24 @@ const api = {
   ) => ipcRenderer.invoke('thread:create', { projectId, title, permissionMode, engine }),
   updateThread: (id: string, patch: Record<string, any>) =>
     ipcRenderer.invoke('thread:update', { id, patch }),
+  archiveThread: (id: string) => ipcRenderer.invoke('thread:archive', { id }),
+  unarchiveThread: (id: string) => ipcRenderer.invoke('thread:unarchive', { id }),
   removeThread: (id: string) => ipcRenderer.invoke('thread:remove', { id }),
   readThreadCachedMessages: (threadId: string) =>
     ipcRenderer.invoke('thread:read-cached-messages', { threadId }),
   branchThreadToNewChat: (threadId: string, messageTimestamp?: number) =>
     ipcRenderer.invoke('thread:branch-to-new', { threadId, messageTimestamp }),
+  inspectThreadUndo: (threadId: string, messageTimestamp: number) =>
+    ipcRenderer.invoke('thread:inspect-undo', { threadId, messageTimestamp }),
+  undoThreadToMessage: (
+    threadId: string,
+    payload: {
+      userMessageIndex: number;
+      messageTimestamp: number;
+      messageText?: string;
+      revertFiles?: boolean;
+    }
+  ) => ipcRenderer.invoke('thread:undo', { threadId, ...payload }),
 
   // CLI Engines (Pi / Codex / Antigravity / ACP Registry)
   checkCliEngines: () => ipcRenderer.invoke('cli-engines:check-all'),
@@ -143,6 +158,13 @@ const api = {
   getPluginEnvMcpStatus: (id: string) => ipcRenderer.invoke('plugins:env-mcp-status', { id }),
   authPluginMcp: (serverKey: string) =>
     ipcRenderer.invoke('plugins:auth-mcp', { serverKey }),
+  browserLoginPlugin: (pluginId: string) =>
+    ipcRenderer.invoke('plugins:browser-login', { pluginId }),
+  onPluginBrowserLoginEvent: (cb: (payload: any) => void) => {
+    const listener = (_: unknown, payload: any) => cb(payload);
+    ipcRenderer.on('plugins:browser-login-event', listener);
+    return () => ipcRenderer.removeListener('plugins:browser-login-event', listener);
+  },
   getPluginMcpAuthStatus: () => ipcRenderer.invoke('plugins:mcp-auth-status'),
   onPluginMcpAuthChanged: (cb: (payload: { serverKey: string; authorized: boolean }) => void) => {
     const listener = (_: unknown, payload: { serverKey: string; authorized: boolean }) =>
@@ -185,6 +207,11 @@ const api = {
     const listener = (_: unknown, panelId: string) => cb(panelId);
     ipcRenderer.on('browser:activate-guest', listener);
     return () => ipcRenderer.removeListener('browser:activate-guest', listener);
+  },
+  onBrowserStateChanged: (cb: () => void) => {
+    const listener = () => cb();
+    ipcRenderer.on('browser:state-changed', listener);
+    return () => ipcRenderer.removeListener('browser:state-changed', listener);
   },
   pickBrowserDownloadDir: () => ipcRenderer.invoke('browser:pick-download-dir'),
   recordBrowserHistory: (entry: { url: string; title?: string }) =>
@@ -278,6 +305,14 @@ const api = {
   }) => ipcRenderer.invoke('pi-config:test-model', input),
   startOAuthLogin: (provider: string, noBrowser?: boolean) =>
     ipcRenderer.invoke('pi-auth:oauth-login', { provider, noBrowser }),
+  respondPiOAuthPrompt: (promptId: string, value: string) =>
+    ipcRenderer.invoke('pi-auth:oauth-respond', { promptId, value }),
+  cancelPiOAuthLogin: () => ipcRenderer.invoke('pi-auth:oauth-cancel'),
+  onPiOAuthEvent: (cb: (payload: any) => void) => {
+    const listener = (_: unknown, payload: any) => cb(payload);
+    ipcRenderer.on('pi-auth:oauth-event', listener);
+    return () => ipcRenderer.removeListener('pi-auth:oauth-event', listener);
+  },
   logoutProvider: (provider: string) => ipcRenderer.invoke('pi-auth:logout', { provider }),
   exportPiConfigBundle: () => ipcRenderer.invoke('pi-config:export-bundle'),
   importPiConfigBundle: () => ipcRenderer.invoke('pi-config:import-bundle'),

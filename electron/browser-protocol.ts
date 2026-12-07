@@ -7,6 +7,7 @@ export interface BrowserTabInfo {
   profile: string;
   title: string;
   url: string;
+  active?: boolean;
 }
 
 export interface BrowserConnectionInfo {
@@ -25,7 +26,30 @@ export interface BrowserControlState {
   companionError?: string;
 }
 
-export type BrowserAction = 'list' | 'select' | 'navigate' | 'snapshot' | 'click' | 'type' | 'evaluate' | 'screenshot';
+export type BrowserAction =
+  | 'list'
+  | 'select'
+  | 'navigate'
+  | 'snapshot'
+  | 'click'
+  | 'type'
+  | 'press'
+  | 'scroll'
+  | 'wait'
+  | 'evaluate'
+  | 'screenshot';
+
+export type BrowserKey =
+  | 'Enter'
+  | 'Escape'
+  | 'Tab'
+  | 'Backspace'
+  | 'ArrowDown'
+  | 'ArrowUp'
+  | 'PageDown'
+  | 'PageUp';
+
+export type BrowserScrollDirection = 'down' | 'up' | 'top' | 'bottom';
 
 export interface BrowserToolInput {
   action: BrowserAction;
@@ -33,6 +57,12 @@ export interface BrowserToolInput {
   url?: string;
   ref?: string;
   text?: string;
+  submit?: boolean;
+  key?: BrowserKey;
+  direction?: BrowserScrollDirection;
+  amount?: number;
+  ms?: number;
+  waitText?: string;
   script?: string;
 }
 

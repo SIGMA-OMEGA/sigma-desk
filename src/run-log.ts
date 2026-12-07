@@ -5,8 +5,17 @@ export function compactRunText(text: string): string {
 }
 
 export function flushRunCommentary(message: UIMessage): void {
-  if (!message.text.trim()) return;
+  const trimmed = compactRunText(message.text);
+  if (!trimmed) {
+    message.text = '';
+    return;
+  }
   const steps = message.steps ?? [];
+  const lastCommentary = [...steps].reverse().find((step) => step.kind === 'commentary');
+  if (lastCommentary && compactRunText(lastCommentary.text ?? '') === trimmed) {
+    message.text = '';
+    return;
+  }
   message.steps = [
     ...steps,
     { kind: 'commentary', id: `note_${steps.length}`, text: message.text },
@@ -22,7 +31,8 @@ export function removeRunCommentaryEcho(text: string, steps: AssistantStep[] = [
 
 type LogEntry =
   | { kind: 'thought' | 'commentary'; id: string; text: string }
-  | { kind: 'tools'; id: string; tools: ToolActivity[] };
+  | { kind: 'tools'; id: string; tools: ToolActivity[] }
+  | { kind: 'compaction'; id: string };
 
 export function groupRunLog({ steps, thinking, tools = [] }: Pick<UIMessage, 'steps' | 'thinking' | 'tools'>): LogEntry[] {
   const entries: LogEntry[] = [];
@@ -44,6 +54,8 @@ export function groupRunLog({ steps, thinking, tools = [] }: Pick<UIMessage, 'st
   for (const step of steps ?? []) {
     if (step.kind === 'tool') {
       if (step.toolId) appendTool(step.toolId);
+    } else if (step.kind === 'compaction') {
+      entries.push({ kind: 'compaction', id: step.id });
     } else if (step.text?.trim()) {
       entries.push({ kind: step.kind, id: step.id, text: compactRunText(step.text) });
     }
@@ -56,13 +68,14 @@ export function groupRunLog({ steps, thinking, tools = [] }: Pick<UIMessage, 'st
 function operationLabel(tool: ToolActivity): string {
   const name = tool.name.toLowerCase().replace(/[\s-]+/g, '_');
   const args = tool.args ?? {};
-  if (/^(web_search|search_web|websearch)$/.test(name)) return '搜索网页';
-  if (/^(read|read_file|view_file|cat)$/.test(name)) return '读取文件';
-  if (/^(write|write_file|edit|edit_file|replace|patch|apply_patch|filechange)$/.test(name)) return '编辑文件';
-  if (/^(grep|search|find|glob|ls|list)$/.test(name)) return '检索文件';
+  if (/^(web_search|search_web|websearch|read_url_content)$/.test(name)) return '搜索网页';
+  if (/^(read|read_file|view_file|view_file_outline|view_code_item|cat)$/.test(name)) return '读取文件';
+  if (/^(write|write_file|write_to_file|edit|edit_file|multi_edit|replace|replace_file_content|multi_replace_file_content|patch|apply_patch|filechange)$/.test(name)) return '编辑文件';
+  if (/^(grep|grep_search|search|find|find_by_name|find_files|glob|ls|list|list_dir|list_files)$/.test(name)) return '检索文件';
   if (/^(bash|shell|exec|run_command|command|terminal|powershell|cmd|commandexecution)$/.test(name) ||
       typeof args.command === 'string' || typeof args.CommandLine === 'string') return '运行命令';
-  if (/^(update_steps|update_plan|todo_write|todowrite|write_todos)$/.test(name)) return '更新任务步骤';
+  if (/^(codemode|code_mode|execute_code|code_execution|run_script|run_workflow)$/.test(name)) return '执行脚本';
+  if (/^(update_steps|update_focus|update_plan|todo_write|todowrite|write_todos)$/.test(name)) return '更新任务步骤';
   return '调用工具';
 }
 

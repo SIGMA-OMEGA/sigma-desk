@@ -48,6 +48,11 @@ export interface CatalogLocalDetection {
   detail?: string;
 }
 
+export const STANDALONE_CONVERSATIONS_PROJECT_ID = '__conversations__';
+
+export type QueuedMessageMode = 'steer' | 'queue';
+export type SendMessageShortcut = 'enter' | 'ctrl+enter';
+
 export interface ProjectItem {
   id: string;
   name: string;
@@ -68,6 +73,9 @@ export interface ThreadItem {
   createdAt: number;
   updatedAt: number;
   pinned?: boolean;
+  pinnedAt?: number;
+  archived?: boolean;
+  archivedAt?: number;
   permissionMode: PermissionMode;
   codeReview?: true;
   engine?: AgentEngine;
@@ -110,6 +118,16 @@ export interface PluginEnvField {
   required?: boolean;
 }
 
+export interface PluginAuthGuide {
+  kind: 'mcp-oauth' | 'github-browser' | 'cli-browser' | 'web-token';
+  buttonLabel: string;
+  summary: string;
+  steps?: string[];
+  actionUrl?: string;
+  fallbackUrlLabel?: string;
+  cliLoginId?: 'firebase' | 'gcloud-adc' | 'gmail-oauth';
+}
+
 export interface PluginInfo {
   id: string;
   name: string;
@@ -119,6 +137,7 @@ export interface PluginInfo {
   vendor?: string;
   docsUrl?: string;
   authHint?: string;
+  authGuide?: PluginAuthGuide;
   mcpServer?: PluginMcpServerSpec;
   envFields?: PluginEnvField[];
   extensions: string[];
@@ -353,7 +372,7 @@ export interface BrowserHistoryEntry {
 }
 
 export interface BrowserSettings {
-  agentBrowser?: 'chrome-existing' | 'edge-existing' | 'builtin' | 'isolated';
+  agentBrowser?: 'chrome-existing' | 'edge-existing' | 'builtin';
   openLinksIn?: 'external' | 'builtin';
   downloadLocation?: string;
   actuationMode?: 'default' | 'review' | 'auto' | 'disabled';
@@ -385,6 +404,8 @@ export interface AppSettings {
   memory?: MemorySettings;
   browser?: BrowserSettings;
   defaultPermissionMode: PermissionMode;
+  queuedMessageMode?: QueuedMessageMode;
+  sendMessageShortcut?: SendMessageShortcut;
   appendSystemPrompt: string;
   autoCompaction: boolean;
   autoRetry: boolean;
@@ -432,6 +453,7 @@ export interface PiRuntimeStatus {
   error?: string;
   pid?: number;
   enabledSkillCount: number;
+  agentTeamLoaded?: boolean;
   stderrTail: string[];
 }
 

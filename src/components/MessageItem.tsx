@@ -17,7 +17,7 @@ import {
   Square,
   MoreHorizontal,
   GitFork,
-  Pencil,
+  Undo2,
   FileText,
   FileEdit,
   Search,
@@ -30,6 +30,7 @@ import {
 import { MarkdownContent } from './MarkdownContent';
 import { ThoughtText } from './ThoughtText';
 import { ImageLightbox } from './ImageLightbox';
+import { LiveDotsIcon } from './LiveDotsIcon';
 import { useImageContextMenu } from './ImageContextMenu';
 import { dragImage, type LightboxImageItem } from '../image-actions';
 import { groupRunLog, summarizeRunOperations } from '../run-log';
@@ -38,9 +39,11 @@ import type { ToolActivity, UIMessage } from '../types/pi';
 
 interface MessageItemProps {
   message: UIMessage;
+  conversationSteps?: 'default' | 'verbose';
+  compacting?: boolean;
   onCopy: (text: string) => void;
   onBranchToNewChat?: (messageTimestamp: number) => void;
-  onEditUserMessage?: (nextText: string) => void | Promise<void>;
+  onUndoToMessage?: () => void;
   changedFilesFooter?: React.ReactNode;
   skillNames?: string[];
 }
@@ -216,12 +219,9 @@ function summarizeToolRow(tool: ToolActivity): {
   const nameLower = (tool.name || '').toLowerCase();
   const a = tool.args ?? {};
   const running = tool.status === 'running';
-  const err = tool.status === 'error';
 
   const statusIcon = running ? (
     <Loader2 size={13} className="spin" style={{ color: '#2563eb', flexShrink: 0 }} />
-  ) : err ? (
-    <AlertCircle size={13} style={{ color: '#dc2626', flexShrink: 0 }} />
   ) : null;
 
   const shortenPath = (p: string) => {
@@ -328,9 +328,7 @@ function summarizeToolRow(tool: ToolActivity): {
     const cmd = String(a.command || a.CommandLine || '').trim();
     const verb = running
       ? '正在运行命令'
-      : err
-        ? `命令未成功${cmd ? ` · ${singleLine(cmd, 66)}` : ''}`
-        : cmd ? `已运行 ${singleLine(cmd, 66)}` : '运行了命令';
+      : cmd ? `已运行 ${singleLine(cmd, 66)}` : '运行了命令';
     return {
       icon: statusIcon ?? <Terminal size={13.5} strokeWidth={1.75} style={{ flexShrink: 0 }} />,
       label: verb,
@@ -414,7 +412,7 @@ const CompactToolRow: React.FC<{ tool: ToolActivity }> = ({ tool }) => {
     <div className="steps-tool-item">
       <button
         type="button"
-        className={`steps-tool-row ${tool.status === 'error' ? 'is-error' : ''}`}
+        className="steps-tool-row"
         onClick={() => setExpanded((v) => !v)}
         disabled={!hasDetails}
         aria-expanded={hasDetails ? expanded : undefined}
@@ -459,17 +457,31 @@ const CompactToolRow: React.FC<{ tool: ToolActivity }> = ({ tool }) => {
   );
 };
 
+const UI_META_TOOL_RE = /^(update_steps|update_focus|update_plan|todo_write|todowrite|write_todos)$/i;
+const CODEMODE_WRAPPER_RE = /^code_?mode$/i;
+
+function isUiMetaTool(tool: ToolActivity): boolean {
+  return UI_META_TOOL_RE.test(String(tool.name || '').trim());
+}
+
+function isCodemodeWrapperTool(tool: ToolActivity): boolean {
+  return CODEMODE_WRAPPER_RE.test(String(tool.name || '').trim());
+}
+
+const StepsActiveDotsIcon: React.FC = () => (
+  <LiveDotsIcon size={15} className="steps-active-dots" />
+);
+
 function RunOperationGroup({ tools }: { tools: ToolActivity[] }) {
-  const { labels, running, failed } = summarizeRunOperations(tools);
+  const { labels, running } = summarizeRunOperations(tools);
   const label = labels.join(' · ');
   return (
     <details className="steps-operation-group">
-      <summary className={`steps-operation-summary${failed ? ' is-error' : ''}`}>
-        {running > 0 ? <Loader2 size={13} className="spin" aria-hidden="true" /> : <Wrench size={13} aria-hidden="true" />}
+      <summary className="steps-operation-summary">
+        {running > 0 ? <Loader2 size={12.5} className="spin" aria-hidden="true" /> : null}
         <span className="steps-operation-label" title={label}>{label}</span>
         {tools.length > 1 && <span className="steps-operation-meta">{tools.length} 项</span>}
         {running > 0 && <span className="steps-operation-meta">进行中</span>}
-        {failed > 0 && <span className="steps-operation-meta">{failed} 项失败</span>}
         <ChevronRight size={13} className="steps-operation-chevron" aria-hidden="true" />
       </summary>
       <div className="steps-operation-items">
@@ -667,18 +679,40 @@ function useRunDisclosure(expandByDefault: boolean) {
   return [expanded, () => setOverride({ phase: expandByDefault, expanded: !expanded })] as const;
 }
 
+export function CompactionNotice({ pending = false }: { pending?: boolean }) {
+  return (
+    <div className="chat-compaction-notice" role="status">
+      <span>
+        {pending && <Loader2 className="spin" size={13} aria-hidden="true" />}
+        {pending ? '正在压缩上下文…' : '上下文已压缩'}
+      </span>
+    </div>
+  );
+}
+
 export const MessageItem: React.FC<MessageItemProps> = ({
   message,
+  conversationSteps = 'default',
+  compacting = false,
   onCopy,
   onBranchToNewChat,
-  onEditUserMessage,
+  onUndoToMessage,
   changedFilesFooter,
   skillNames = [],
 }) => {
   const openImageMenu = useImageContextMenu();
   const isStreaming = Boolean(message.isStreaming);
   const checklistItems = message.planSteps ?? [];
-  const [stepsExpanded, toggleSteps] = useRunDisclosure(isStreaming);
+  const hasSteps = Boolean(
+    message.thinking?.trim() ||
+      message.tools?.length ||
+      message.steps?.some((step) => step.kind !== 'compaction')
+  );
+  const lacksFinalAnswer =
+    message.role === 'assistant' && !isStreaming && !message.text?.trim() && hasSteps;
+  const [stepsExpanded, toggleSteps] = useRunDisclosure(
+    conversationSteps === 'verbose' || lacksFinalAnswer
+  );
   const [checklistExpanded, setChecklistExpanded] = useState(true);
   const toggleChecklist = () => setChecklistExpanded((v) => !v);
   const [copied, setCopied] = useState(false);
@@ -690,12 +724,8 @@ export const MessageItem: React.FC<MessageItemProps> = ({
   const [resolvedLocalImgs, setResolvedLocalImgs] = useState<
     Array<{ dataUrl: string; mimeType: string; filePath: string; fileName: string }>
   >([]);
-  const [editing, setEditing] = useState(false);
-  const [editDraft, setEditDraft] = useState(message.text);
-  const [submittingEdit, setSubmittingEdit] = useState(false);
   const [liveMs, setLiveMs] = useState<number>(message.durationMs ?? 0);
   const moreRef = useRef<HTMLDivElement>(null);
-  const editTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const detectedImagePaths = useMemo(() => {
     if (message.role !== 'assistant') return [];
@@ -786,23 +816,6 @@ export const MessageItem: React.FC<MessageItemProps> = ({
   }, [message.role, message.images, resolvedLocalImgs]);
 
   useEffect(() => {
-    if (!editing) return;
-    const el = editTextareaRef.current;
-    if (!el) return;
-    el.focus();
-    const len = el.value.length;
-    el.setSelectionRange(len, len);
-  }, [editing]);
-
-  useEffect(() => {
-    if (!editing) return;
-    const el = editTextareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.max(48, Math.min(280, el.scrollHeight))}px`;
-  }, [editing, editDraft]);
-
-  useEffect(() => {
     if (!moreOpen) return;
     const onOutside = (e: MouseEvent) => {
       if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
@@ -864,22 +877,8 @@ export const MessageItem: React.FC<MessageItemProps> = ({
       alt: img.name || `attachment-${idx + 1}`,
       filePath: img.filePath,
     }));
-    const canSendEdit = Boolean(editDraft.trim() || lightboxImages.length > 0) && !submittingEdit;
-
-    const handleSubmitEdit = async () => {
-      if (!canSendEdit || !onEditUserMessage) return;
-      const nextText = editDraft.trim();
-      setSubmittingEdit(true);
-      try {
-        setEditing(false);
-        await onEditUserMessage(nextText);
-      } finally {
-        setSubmittingEdit(false);
-      }
-    };
-
     return (
-      <div className={`msg-user-row ${editing ? 'is-editing' : ''}`}>
+      <div className="msg-user-row">
         {lightboxImages.length > 0 && (
           <div className="msg-user-images">
             {lightboxImages.map((img, i) => (
@@ -897,94 +896,43 @@ export const MessageItem: React.FC<MessageItemProps> = ({
           </div>
         )}
 
-        {editing ? (
-          <div className="msg-user-edit-card">
-            <textarea
-              ref={editTextareaRef}
-              className="msg-user-edit-textarea"
-              value={editDraft}
-              onChange={(e) => setEditDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  setEditing(false);
-                  setEditDraft(message.text);
-                } else if (
-                  e.key === 'Enter' &&
-                  !e.shiftKey &&
-                  !(e.nativeEvent as KeyboardEvent).isComposing
-                ) {
-                  e.preventDefault();
-                  handleSubmitEdit();
-                }
-              }}
-              placeholder="编辑消息内容…"
-            />
-            <div className="msg-user-edit-actions">
-              <button
-                type="button"
-                className="msg-user-edit-cancel"
-                onClick={() => {
-                  setEditing(false);
-                  setEditDraft(message.text);
-                }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="msg-user-edit-send"
-                disabled={!canSendEdit}
-                onClick={handleSubmitEdit}
-              >
-                发送
-              </button>
-            </div>
-          </div>
-        ) : (
-          <>
-            <div className="msg-user-bubble">{(() => {
-              const invocation = nativeSkillInvocation(message.text);
-              if (invocation) return [`/skill:${invocation[1]}`, invocation[3]].filter(Boolean).join(' ');
-              if (message.text.startsWith('AI 代码审查 · ') && message.text.includes('<sigma_review_input')) {
-                return message.text.split('\n', 1)[0];
-              }
-              return message.text;
-            })()}</div>
-            <div className="msg-user-actions">
-              {message.timestamp > 0 && (
-                <span className="msg-user-time">{formatCodexTimestamp(message.timestamp)}</span>
-              )}
-              <button
-                type="button"
-                className="msg-user-action-btn"
-                onClick={handleCopy}
-                aria-label="复制消息"
-              >
-                {copied ? (
-                  <Check size={14} color="#16a34a" />
-                ) : (
-                  <Copy size={14} strokeWidth={1.75} />
-                )}
-                <span className="msg-user-tooltip">{copied ? '已复制' : '复制消息'}</span>
-              </button>
-              {onEditUserMessage && (
-                <button
-                  type="button"
-                  className="msg-user-action-btn"
-                  onClick={() => {
-                    setEditDraft(message.text);
-                    setEditing(true);
-                  }}
-                  aria-label="编辑消息"
-                >
-                  <Pencil size={14} strokeWidth={1.75} />
-                  <span className="msg-user-tooltip">编辑消息</span>
-                </button>
-              )}
-            </div>
-          </>
-        )}
+        <div className="msg-user-bubble">{(() => {
+          const invocation = nativeSkillInvocation(message.text);
+          if (invocation) return [`/skill:${invocation[1]}`, invocation[3]].filter(Boolean).join(' ');
+          if (message.text.startsWith('AI 代码审查 · ') && message.text.includes('<sigma_review_input')) {
+            return message.text.split('\n', 1)[0];
+          }
+          return message.text;
+        })()}</div>
+        <div className="msg-user-actions">
+          {message.timestamp > 0 && (
+            <span className="msg-user-time">{formatCodexTimestamp(message.timestamp)}</span>
+          )}
+          <button
+            type="button"
+            className="msg-user-action-btn"
+            onClick={handleCopy}
+            aria-label="复制消息"
+          >
+            {copied ? (
+              <Check size={14} color="#16a34a" />
+            ) : (
+              <Copy size={14} strokeWidth={1.75} />
+            )}
+            <span className="msg-user-tooltip">{copied ? '已复制' : '复制消息'}</span>
+          </button>
+          {onUndoToMessage && (
+            <button
+              type="button"
+              className="msg-user-action-btn"
+              onClick={onUndoToMessage}
+              aria-label="撤回到此处"
+            >
+              <Undo2 size={14} strokeWidth={1.75} />
+              <span className="msg-user-tooltip">撤回到此处</span>
+            </button>
+          )}
+        </div>
 
         {previewImgIndex !== null && lightboxImages.length > 0 && (
           <ImageLightbox
@@ -1019,30 +967,9 @@ export const MessageItem: React.FC<MessageItemProps> = ({
     );
   }
 
-  if (message.role === 'compaction') {
-    return (
-      <div
-        style={{
-          width: '100%',
-          padding: '10px 14px',
-          borderRadius: 11,
-          border: '1px solid #e5e7ec',
-          background: '#f8fafc',
-          fontSize: 12.5,
-          color: '#5c6370',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, marginBottom: 4 }}>
-          <Sparkles size={13} color="#2563eb" />
-          <span>上下文已自动压缩</span>
-        </div>
-        <div style={{ whiteSpace: 'pre-wrap' }}>{message.text}</div>
-      </div>
-    );
-  }
+  if (message.role === 'compaction') return <CompactionNotice />;
 
   // ============ Assistant Turn ============
-  const hasSteps = Boolean(message.thinking?.trim() || message.tools?.length || message.steps?.length);
   const isGeneratingVideo = Boolean(
     message.isStreaming &&
       (message.mediaProgress?.kind === 'video' ||
@@ -1103,12 +1030,47 @@ export const MessageItem: React.FC<MessageItemProps> = ({
     return '查看思考过程';
   })();
 
-  const showTimeline = hasSteps && stepsExpanded;
+  const logEntries = groupRunLog(message);
+  const hasConcreteTools = logEntries.some(
+    (entry) =>
+      entry.kind === 'tools' &&
+      entry.tools.some((t) => !isUiMetaTool(t) && !isCodemodeWrapperTool(t))
+  );
+  const shouldShowTool = (t: ToolActivity) =>
+    !isUiMetaTool(t) && (!hasConcreteTools || !isCodemodeWrapperTool(t));
+  const hasCollapsibleDetails = logEntries.some(
+    (entry) =>
+      entry.kind === 'thought' ||
+      (entry.kind === 'tools' && entry.tools.some(shouldShowTool))
+  );
+  const rawVisibleEntries = isStreaming
+    ? stepsExpanded
+      ? logEntries
+      : logEntries.filter((entry) => entry.kind !== 'thought' && entry.kind !== 'tools')
+    : stepsExpanded
+      ? logEntries
+      : [];
+  const visibleEntries: typeof logEntries = [];
+  for (const entry of rawVisibleEntries) {
+    if (entry.kind !== 'tools') {
+      visibleEntries.push(entry);
+    } else {
+      const filteredTools = entry.tools.filter(shouldShowTool);
+      if (filteredTools.length === 0) continue;
+      const prev = visibleEntries[visibleEntries.length - 1];
+      if (prev?.kind === 'tools') {
+        prev.tools = [...prev.tools, ...filteredTools];
+      } else {
+        visibleEntries.push({ ...entry, tools: [...filteredTools] });
+      }
+    }
+  }
+  const showTimeline = visibleEntries.length > 0;
+  const canToggleDisclosure = isStreaming ? hasCollapsibleDetails : hasSteps;
+  const disclosureExpanded = canToggleDisclosure && stepsExpanded;
   const showDisclosure = hasSteps || isStreaming || Boolean(message.durationMs);
-  // Antigravity-style placement:
-  // While streaming with the run log expanded, keep the checklist card below the growing timeline
-  // so it rides downward with live progress. When the log is collapsed or the run finishes, place it on top.
-  const placeChecklistBelowTimeline = isStreaming && showTimeline;
+  const compactions = message.steps?.filter((step) => step.kind === 'compaction') ?? [];
+  const placeChecklistBelowTimeline = isStreaming || compacting || compactions.length > 0;
 
   const checklistCard = showChecklistCard ? (
     <div className={`steps-checklist-card ${placeChecklistBelowTimeline ? 'is-following' : ''}`}>
@@ -1119,7 +1081,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({
             {status === 'done' ? (
               <CheckCircle2 size={15} strokeWidth={1.75} className="steps-checklist-ico done" />
             ) : status === 'in_progress' ? (
-              <Loader2 size={15} strokeWidth={1.9} className="spin steps-checklist-ico active" />
+              <StepsActiveDotsIcon />
             ) : status === 'interrupted' ? (
               <CirclePause size={15} strokeWidth={1.75} className="steps-checklist-ico" aria-hidden="true" />
             ) : status === 'failed' ? (
@@ -1151,15 +1113,21 @@ export const MessageItem: React.FC<MessageItemProps> = ({
               type="button"
               className="steps-disclosure-btn"
               onClick={toggleSteps}
-              disabled={!hasSteps}
-              aria-expanded={hasSteps ? showTimeline : undefined}
-              title={hasSteps ? '展开/收起运行日志' : undefined}
-              style={{ cursor: hasSteps ? 'pointer' : 'default' }}
+              disabled={!canToggleDisclosure}
+              aria-expanded={canToggleDisclosure ? disclosureExpanded : undefined}
+              title={
+                canToggleDisclosure
+                  ? isStreaming
+                    ? '展开/收起工具调用与思考过程'
+                    : '展开/收起运行日志'
+                  : undefined
+              }
+              style={{ cursor: canToggleDisclosure ? 'pointer' : 'default' }}
             >
-              {message.isStreaming && <span className="thread-status-dot" />}
+              {isStreaming && <span className="thread-status-dot" />}
               <span>{disclosureLabel}</span>
-              {hasSteps &&
-                (showTimeline ? (
+              {canToggleDisclosure &&
+                (disclosureExpanded ? (
                   <ChevronDown size={13.5} strokeWidth={1.8} />
                 ) : (
                   <ChevronRight size={13.5} strokeWidth={1.8} />
@@ -1192,13 +1160,36 @@ export const MessageItem: React.FC<MessageItemProps> = ({
 
       {showTimeline && (
         <div className="steps-timeline">
-          {groupRunLog(message).map((entry) => {
+          {visibleEntries.map((entry) => {
             if (entry.kind === 'tools') return <RunOperationGroup key={entry.id} tools={entry.tools} />;
             if (entry.kind === 'thought') return <RunThought key={entry.id} text={entry.text} />;
-            return <div key={entry.id} className="steps-commentary"><ThoughtText text={entry.text} /></div>;
+            if (entry.kind === 'compaction') return <CompactionNotice key={entry.id} />;
+            return (
+              <div key={entry.id} className="steps-commentary">
+                <MarkdownContent
+                  content={entry.text}
+                  onOpenLocalImage={handleOpenLocalImageLink}
+                  onOpenImageUrl={(src, alt) => setAdhocLightboxImg({ src, alt })}
+                />
+              </div>
+            );
           })}
         </div>
       )}
+
+      {!showTimeline && compactions.map((step) => <CompactionNotice key={step.id} />)}
+      {compacting && <CompactionNotice pending />}
+
+      {isStreaming && message.text ? (
+        <div className="steps-commentary">
+          <MarkdownContent
+            isStreaming={true}
+            content={message.text}
+            onOpenLocalImage={handleOpenLocalImageLink}
+            onOpenImageUrl={(src, alt) => setAdhocLightboxImg({ src, alt })}
+          />
+        </div>
+      ) : null}
 
       {placeChecklistBelowTimeline && checklistCard}
 
@@ -1222,15 +1213,13 @@ export const MessageItem: React.FC<MessageItemProps> = ({
         </div>
       )}
 
-      {message.text ? (
+      {!isStreaming && message.text ? (
         <MarkdownContent
-          isStreaming={isStreaming}
+          isStreaming={false}
           content={message.text}
           onOpenLocalImage={handleOpenLocalImageLink}
           onOpenImageUrl={(src, alt) => setAdhocLightboxImg({ src, alt })}
         />
-      ) : message.isStreaming && !isGeneratingImage && !isGeneratingVideo && !hasSteps ? (
-        <div style={{ color: '#9ca3af', fontSize: 13.5 }}>正在生成回复…</div>
       ) : null}
 
       {/* Soft dotted-grid media generation progress placeholder */}

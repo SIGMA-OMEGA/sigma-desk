@@ -11,6 +11,7 @@ import {
   Globe,
   Keyboard,
   Download,
+  Archive,
   HardDrive,
   ArrowUpRight,
   X,
@@ -27,6 +28,7 @@ export type CodexSettingsTab =
   | 'browser'
   | 'shortcuts'
   | 'import'
+  | 'archived'
   | 'storage';
 
 interface SettingsSidebarProps {
@@ -40,6 +42,7 @@ interface SettingsSidebarProps {
   userDisplayName: string;
   userInitials: string;
   enabledSkillsCount: number;
+  archivedThreadsCount?: number;
   agentTeamEnabled?: boolean;
 }
 
@@ -62,6 +65,7 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
   userDisplayName,
   userInitials,
   enabledSkillsCount,
+  archivedThreadsCount = 0,
   agentTeamEnabled = false,
 }) => {
   const q = searchQuery.trim().toLowerCase();
@@ -141,6 +145,13 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
           label: '导入',
           keywords: '导入 扫描 skill 本地',
           icon: Download,
+        },
+        {
+          id: 'archived',
+          label: '已归档的聊天',
+          keywords: '归档 聊天 会话 恢复 取消归档 archive thread',
+          icon: Archive,
+          badge: archivedThreadsCount > 0 ? String(archivedThreadsCount) : undefined,
         },
         {
           id: 'storage',

@@ -8,6 +8,14 @@ import { piUserQuestion, readQuestionAnswers } from './user-question';
 import type { AppStore } from './store';
 import type { PermissionMode, PiRuntimeStatus, UserQuestion } from './types';
 
+const PI_LIVE_PROGRESS_PROMPT = [
+  '[Live Progress Narration]',
+  'During multi-step tasks that invoke tools, do not stay silent until the very end. Always respond in the user\'s language (or the language explicitly requested by the user/rules):',
+  '1. Before your first tool batch, write 1–2 concise sentences in your visible response explaining what you are about to inspect or do.',
+  '2. Whenever you finish a phase, find the root cause, or move to the next step, write 1–2 concise sentences alongside the tool calls summarizing what you did and what comes next.',
+  '3. For tasks with 3+ distinct phases, maintain a concise goal checklist via `update_steps` in the user\'s language and mark all steps `done` before your final reply.',
+].join('\n');
+
 interface PendingRequest {
   resolve: (value: any) => void;
   reject: (reason?: any) => void;
@@ -32,6 +40,7 @@ interface ManagedRuntime {
   skillsSignature: string;
   pendingQuestions: Map<string, UserQuestion[]>;
   enabledSkillCount: number;
+  agentTeamLoaded?: boolean;
   proc: ChildProcessWithoutNullStreams;
   state: PiRuntimeStatus['state'];
   error?: string;
@@ -117,6 +126,50 @@ export function resolvePiLaunchSpec(customBinaryPath?: string): LaunchSpec {
   };
 }
 
+export function resolvePiPackageIndexPath(customBinaryPath?: string): {
+  nodeBin: string;
+  indexPath: string;
+  envExtra?: Record<string, string>;
+} | null {
+  const nodeBin = findExecutable('node') ?? process.execPath;
+  const envExtra = nodeBin === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : undefined;
+  const candidates: string[] = [];
+
+  const spec = resolvePiLaunchSpec(customBinaryPath);
+  const firstArg = spec.prefixArgs[0];
+  if (firstArg && /\.(js|mjs)$/i.test(firstArg)) {
+    candidates.push(path.join(path.dirname(firstArg), 'index.js'));
+  }
+
+  const piBin = customBinaryPath?.trim() || findExecutable('pi');
+  if (piBin) {
+    const binDir = path.dirname(piBin);
+    candidates.push(
+      path.join(binDir, 'index.js'),
+      path.join(binDir, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
+      path.join(binDir, '..', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
+      path.join(binDir, '..', 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js')
+    );
+    try {
+      const real = fs.realpathSync(piBin);
+      candidates.push(path.join(path.dirname(real), 'index.js'));
+    } catch {
+      // ignore realpath errors
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return { nodeBin, indexPath: candidate, envExtra };
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
 function findExecutable(name: string): string | null {
   try {
     const isWin = process.platform === 'win32';
@@ -144,6 +197,7 @@ function findExecutable(name: string): string | null {
 
 export class PiRpcManager {
   private readonly runtimes = new Map<string, ManagedRuntime>();
+  private readonly runtimeStarts = new Map<string, Promise<ManagedRuntime>>();
 
   constructor(
     private readonly store: AppStore,
@@ -329,6 +383,7 @@ export class PiRpcManager {
       error: rt.error,
       pid: rt.proc.pid,
       enabledSkillCount: rt.enabledSkillCount,
+      agentTeamLoaded: rt.agentTeamLoaded,
       stderrTail: [...rt.stderrTail],
     };
   }
@@ -341,6 +396,7 @@ export class PiRpcManager {
         error: rt.error,
         pid: rt.proc.pid,
         enabledSkillCount: rt.enabledSkillCount,
+        agentTeamLoaded: rt.agentTeamLoaded,
         stderrTail: [...rt.stderrTail],
       },
     });
@@ -420,9 +476,13 @@ export class PiRpcManager {
       .filter(([, m]) => typeof m === 'string' && m.trim())
       .map(([r, m]) => `${r}=${m}`)
       .join(', ');
-    const teamPrompt = settings.agentTeamEnabled
+    const teamExtensionPath = path.join(__dirname, 'pi-team-extension.mjs');
+    const loadTeam = settings.agentTeamEnabled && !settings.disableExtensions && permissionMode !== 'readonly'
+      && fs.existsSync(teamExtensionPath);
+    if (loadTeam) args.push('--extension', teamExtensionPath);
+    const teamPrompt = loadTeam
       ? [
-          '【智能体团队协作模式已启用】你拥有 `agent_team` 工具，可将复杂任务拆分并委派给独立子智能体角色（scout 侦察、planner 规划、worker 开发、reviewer 审查），支持单任务、多智能体并行（tasks）与流水线接力（chain）。',
+          '【智能体团队协作模式已启用】复杂任务可委派给独立子智能体。用户明确要求使用智能体团队时，请实际调用 `agent_team` 委派任务，而不要只描述分工。支持单任务、多智能体并行（tasks）和流水线接力（chain）。',
           roleLines ? `用户预设角色模型：${roleLines}（未指定的角色默认跟随当前会话模型）。` : '',
           allowDynamic
             ? '允许动态多模型协作：你可以在 `agent_team` 的任务项中传入 `model: "provider/model-id"`，为不同子任务动态分配当前已接入的不同模型并行工作。'
@@ -431,17 +491,12 @@ export class PiRpcManager {
           .filter(Boolean)
           .join(' ')
       : '';
-    if (settings.agentTeamEnabled) {
-      const extPath = path.join(__dirname, 'pi-team-extension.mjs');
-      if (fs.existsSync(extPath)) {
-        args.push('--extension', extPath);
-      }
-    }
 
     const rulesInfo = this.store.formatRulesPromptForProject(projectId);
     const memoryInfo = this.store.formatMemoryPromptForProject(projectId);
     const mergedPrompt = [
       settings.appendSystemPrompt.trim(),
+      PI_LIVE_PROGRESS_PROMPT,
       memoryInfo.text,
       rulesInfo.text,
       teamPrompt,
@@ -455,7 +510,7 @@ export class PiRpcManager {
 
     return {
       args,
-      skillsSignature: `${skillInfo.signature}|rules:${rulesInfo.signature}|mem:${memoryInfo.signature}|plugins:${JSON.stringify(pluginExtensions)}|core:${coreExtLoaded ? '1' : '0'}|team:${settings.agentTeamEnabled ? '1' : '0'}|dyn:${allowDynamic ? '1' : '0'}|roles:${JSON.stringify(roleModels)}`,
+      skillsSignature: `${skillInfo.signature}|rules:${rulesInfo.signature}|mem:${memoryInfo.signature}|plugins:${JSON.stringify(pluginExtensions)}|core:${coreExtLoaded ? '1' : '0'}|team:${loadTeam ? '1' : '0'}|dyn:${allowDynamic ? '1' : '0'}|roles:${JSON.stringify(roleModels)}`,
       enabledSkillCount: skillInfo.count,
     };
   }
@@ -546,7 +601,20 @@ export class PiRpcManager {
     }
   }
 
-  public async ensureRuntime(threadId: string, forceRestart = false): Promise<ManagedRuntime> {
+  public ensureRuntime(threadId: string, forceRestart = false): Promise<ManagedRuntime> {
+    // A settings-triggered reconnect and an incoming prompt must not start two CLIs
+    // against the same session file. Recheck the signature after the preceding start.
+    const previous = this.runtimeStarts.get(threadId);
+    const next = (previous ? previous.catch(() => {}) : Promise.resolve())
+      .then(() => this.ensureRuntimeInternal(threadId, forceRestart))
+      .finally(() => {
+        if (this.runtimeStarts.get(threadId) === next) this.runtimeStarts.delete(threadId);
+      });
+    this.runtimeStarts.set(threadId, next);
+    return next;
+  }
+
+  private async ensureRuntimeInternal(threadId: string, forceRestart: boolean): Promise<ManagedRuntime> {
     const thread = this.store.getThread(threadId);
     if (!thread) {
       throw new Error(`找不到会话: ${threadId}`);
@@ -740,6 +808,14 @@ export class PiRpcManager {
       return;
     }
 
+    if (record.type === 'extension_ui_request' && record.method === 'setStatus'
+        && record.statusKey === 'sigma-agent-team') {
+      if (this.runtimes.get(rt.threadId) !== rt) return;
+      rt.agentTeamLoaded = record.statusText === 'ready';
+      this.emitStatus(rt);
+      return;
+    }
+
     // Track streaming state transitions
     if (record.type === 'agent_start') {
       rt.state = 'streaming';
@@ -874,12 +950,12 @@ export class PiRpcManager {
     });
   }
 
-  public async restartAllActiveForSkillsChange(): Promise<void> {
+  public async restartAllActiveForSkillsChange(forceRestart = true): Promise<void> {
     const activeIds = Array.from(this.runtimes.keys());
     for (const id of activeIds) {
       const rt = this.runtimes.get(id);
       if (rt && rt.state !== 'streaming') {
-        await this.ensureRuntime(id, true).catch(() => {});
+        await this.ensureRuntime(id, forceRestart).catch(() => {});
       }
     }
   }

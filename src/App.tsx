@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, CornerDownLeft, FileText, X } from 'lucide-react';
 import { TitleBar } from './components/TitleBar';
 import { IconRail } from './components/IconRail';
 import { Sidebar } from './components/Sidebar';
@@ -12,9 +13,13 @@ import { PluginsView, type ExtensionTab } from './components/PluginsView';
 import { AutomationsView } from './components/AutomationsView';
 import { CreateProjectModal } from './components/CreateProjectModal';
 import { closeStreamWindow, recordStreamDelta, settleTelemetry, startTelemetry } from './thread-telemetry';
-import { flushRunCommentary, removeRunCommentaryEcho } from './run-log';
+import { compactRunText, flushRunCommentary, removeRunCommentaryEcho } from './run-log';
 import { nativeSkillInvocation } from './skill-activity';
+import { applyChatPreference, draftThinkingLevels, matchingChatModel, preferredChatEngine, sameChatModel } from './chat-preferences';
+import type { ChatPreference, RecentChatPreferences } from './chat-preferences';
+import { sendPreparedPrompt } from './chat-startup';
 import type { BrowserTabInfo } from '../electron/browser-protocol';
+import { STANDALONE_CONVERSATIONS_PROJECT_ID } from './types/pi';
 import type {
   ActiveNavSection,
   AgentEngine,
@@ -33,6 +38,7 @@ import type {
   PiModel,
   PiRuntimeStatus,
   PlanChecklistItem,
+  ProjectItem,
   RightPanelTab,
   ThreadItem,
   ThreadRuntimeData,
@@ -42,9 +48,85 @@ import type {
   VoiceSettings,
 } from './types/pi';
 
+const STANDALONE_CONVERSATIONS_PROJECT: ProjectItem = {
+  id: STANDALONE_CONVERSATIONS_PROJECT_ID,
+  name: '对话',
+  path: '',
+  pinned: false,
+  gitEnabled: false,
+  createdAt: 0,
+  updatedAt: 0,
+  skillOverrides: {},
+};
+
+function undoFileBasename(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/');
+  return normalized.split('/').pop() || filePath;
+}
+
+function renderUndoFileIcon(filePath: string): React.ReactNode {
+  const lower = filePath.toLowerCase();
+  if (/\.(tsx|jsx)$/.test(lower)) {
+    return (
+      <svg
+        width="15"
+        height="15"
+        viewBox="0 0 24 24"
+        fill="none"
+        className="undo-file-ico is-react"
+        aria-hidden="true"
+      >
+        <circle cx="12" cy="12" r="2.1" fill="currentColor" />
+        <ellipse cx="12" cy="12" rx="9.2" ry="3.8" stroke="currentColor" strokeWidth="1.5" />
+        <ellipse
+          cx="12"
+          cy="12"
+          rx="9.2"
+          ry="3.8"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          transform="rotate(60 12 12)"
+        />
+        <ellipse
+          cx="12"
+          cy="12"
+          rx="9.2"
+          ry="3.8"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          transform="rotate(120 12 12)"
+        />
+      </svg>
+    );
+  }
+  if (/\.(ts|mts|cts)$/.test(lower)) {
+    return <span className="undo-file-badge is-ts" aria-hidden="true">TS</span>;
+  }
+  if (/\.(js|mjs|cjs)$/.test(lower)) {
+    return <span className="undo-file-badge is-js" aria-hidden="true">JS</span>;
+  }
+  if (/\.(css|scss|less)$/.test(lower)) {
+    return <span className="undo-file-badge is-css" aria-hidden="true">{'{ }'}</span>;
+  }
+  if (/\.jsonc?$/.test(lower)) {
+    return <span className="undo-file-badge is-json" aria-hidden="true">{'{ }'}</span>;
+  }
+  if (/\.(html|htm|xml|svg)$/.test(lower)) {
+    return <span className="undo-file-badge is-html" aria-hidden="true">{'<>'}</span>;
+  }
+  if (/\.(md|mdx)$/.test(lower)) {
+    return <span className="undo-file-badge is-md" aria-hidden="true">M↓</span>;
+  }
+  if (/\.py$/.test(lower)) {
+    return <span className="undo-file-badge is-py" aria-hidden="true">PY</span>;
+  }
+  return <FileText size={14} strokeWidth={1.75} className="undo-file-ico is-generic" aria-hidden="true" />;
+}
+
 interface CachedEngineModels {
   models: PiModel[];
   defaultModel: PiModel | null;
+  thinkingLevel?: string;
   thinkingLevels: string[];
   updatedAt: number;
 }
@@ -78,9 +160,18 @@ function reviewQuestion(question: string, options: Array<{ label: string; descri
 }
 
 const ENGINE_MODELS_CACHE_KEY = 'pi_desk_engine_models_cache_v1';
+const RECENT_CHAT_PREFERENCES_KEY = 'pi_desk_recent_chat_preferences_v1';
 const EMPTY_ATTACHMENTS: AttachmentItem[] = [];
 const EMPTY_GIT_FILES: GitChangedFile[] = [];
 const EMPTY_TURN_CHANGES: TurnChangesRecord[] = [];
+
+function loadRecentChatPreferences(): RecentChatPreferences {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(RECENT_CHAT_PREFERENCES_KEY) ?? 'null');
+    if (saved?.byEngine && typeof saved.byEngine === 'object') return saved;
+  } catch { /* Use the configured defaults if local storage is unavailable. */ }
+  return { byEngine: {} };
+}
 
 function loadEngineModelsCache(): Record<string, CachedEngineModels> {
   try {
@@ -349,12 +440,26 @@ export const App: React.FC = () => {
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [isDraftNewChat, setIsDraftNewChat] = useState(false);
   const creatingDraftRequest = useRef<symbol | null>(null);
-  const startingFirstPrompts = useRef(new Map<string, { cancelled: boolean }>());
+  const startingFirstPrompts = useRef(new Map<string, { cancelled: boolean; media?: true }>());
   const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
   const [draftNewChatText, setDraftNewChatText] = useState('');
   const [draftBrowserTarget, setDraftBrowserTarget] = useState<BrowserTabInfo | null>(null);
   const [draftPermissionMode, setDraftPermissionMode] = useState<PermissionMode>('full');
   const [draftEngine, setDraftEngine] = useState<AgentEngine>('pi');
+  const [recentChatPreferences, setRecentChatPreferences] = useState(loadRecentChatPreferences);
+  const recentChatPreferencesRef = useRef(recentChatPreferences);
+  const rememberChatPreference = (engine: AgentEngine, patch: ChatPreference = {}) => {
+    const previous = recentChatPreferencesRef.current;
+    const next: RecentChatPreferences = {
+      engine,
+      byEngine: { ...previous.byEngine, [engine]: { ...previous.byEngine[engine], ...patch } },
+    };
+    recentChatPreferencesRef.current = next;
+    setRecentChatPreferences(next);
+    try {
+      window.localStorage.setItem(RECENT_CHAT_PREFERENCES_KEY, JSON.stringify(next));
+    } catch { /* Keep the selection in memory for this run. */ }
+  };
   const [projectPickerOpenSignal, setProjectPickerOpenSignal] = useState(0);
   const [createProjectModalOpen, setCreateProjectModalOpen] = useState(false);
   const [navHistory, setNavHistory] = useState<string[]>([]);
@@ -390,6 +495,10 @@ export const App: React.FC = () => {
   const [engineModelsCache, setEngineModelsCache] = useState<Record<string, CachedEngineModels>>(
     () => loadEngineModelsCache()
   );
+  const draftCache = engineModelsCache[draftEngine];
+  const draftPreference = recentChatPreferences.byEngine[draftEngine];
+  const draftModel = matchingChatModel(draftCache?.models ?? [], draftPreference?.model)
+    ?? draftCache?.defaultModel ?? null;
   const [hydratingThreadIds, setHydratingThreadIds] = useState<Record<string, boolean>>({});
   const storeThreadsRef = useRef<ThreadItem[]>([]);
   useEffect(() => {
@@ -397,7 +506,7 @@ export const App: React.FC = () => {
   }, [store?.threads]);
 
   const updateEngineModelsCache = useCallback(
-    (engineId: string, models: PiModel[], defaultModel: PiModel | null, thinkingLevels?: string[]) => {
+    (engineId: string, models: PiModel[], defaultModel: PiModel | null, thinkingLevels?: string[], thinkingLevel?: string) => {
       if (!engineId || models.length === 0) return;
       setEngineModelsCache((prev) => {
         const next: Record<string, CachedEngineModels> = {
@@ -405,6 +514,7 @@ export const App: React.FC = () => {
           [engineId]: {
             models,
             defaultModel: defaultModel ?? prev[engineId]?.defaultModel ?? models[0] ?? null,
+            thinkingLevel,
             thinkingLevels:
               thinkingLevels && thinkingLevels.length > 0
                 ? thinkingLevels
@@ -442,6 +552,28 @@ export const App: React.FC = () => {
   const [renameRequest, setRenameRequest] = useState<{ threadId: string; nonce: number } | null>(
     null
   );
+  const [sidebarSearchRequested, setSidebarSearchRequested] = useState(false);
+  const [composerFocusSignal, setComposerFocusSignal] = useState(0);
+  const [undoConfirm, setUndoConfirm] = useState<{
+    threadId: string;
+    messageIndex: number;
+    userMessageIndex: number;
+    messageTimestamp: number;
+    rawText: string;
+    displayText: string;
+    images: NonNullable<UIMessage['images']>;
+    removedCount: number;
+    loading: boolean;
+    submitting: boolean;
+    reversibleFiles: Array<{
+      path: string;
+      action: 'restore' | 'delete' | 'recreate';
+      added?: number;
+      removed?: number;
+    }>;
+    unreversibleFiles: string[];
+    revertFiles: boolean;
+  } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
@@ -483,7 +615,7 @@ export const App: React.FC = () => {
     refreshStore().then((data) => {
       if (data) {
         setDraftPermissionMode(data.settings.defaultPermissionMode);
-        setDraftEngine(data.settings.defaultEngine ?? 'pi');
+        setDraftEngine(preferredChatEngine(recentChatPreferencesRef.current, data.settings));
       }
       if (data && data.threads.length > 0) {
         const sorted = [...data.threads].sort((a, b) => b.updatedAt - a.updatedAt);
@@ -546,7 +678,9 @@ export const App: React.FC = () => {
   const activeProject = useMemo(
     () =>
       activeThread
-        ? store?.projects.find((p) => p.id === activeThread.projectId) ?? null
+        ? activeThread.projectId === STANDALONE_CONVERSATIONS_PROJECT_ID
+          ? STANDALONE_CONVERSATIONS_PROJECT
+          : store?.projects.find((p) => p.id === activeThread.projectId) ?? null
         : store?.projects[0] ?? null,
     [store, activeThread]
   );
@@ -555,8 +689,14 @@ export const App: React.FC = () => {
     ? activeProject
     : store?.projects.find((project) => project.id === draftProjectId) ??
       (store?.projects.length === 1 ? store.projects[0] : null);
-  const activeCodeReviewFlow = reviewProject?.gitEnabled && codeReviewFlow?.projectId === reviewProject.id &&
-    codeReviewFlow.projectPath === reviewProject.path && codeReviewFlow.sourceThreadId === reviewSourceThread?.id ? codeReviewFlow : null;
+  const activeCodeReviewFlow =
+    reviewProject?.gitEnabled &&
+    codeReviewFlow &&
+    codeReviewFlow.projectId === reviewProject.id &&
+    codeReviewFlow.projectPath === reviewProject.path &&
+    codeReviewFlow.sourceThreadId === reviewSourceThread?.id
+      ? codeReviewFlow
+      : null;
   const reviewContext = JSON.stringify([reviewProject?.id, reviewProject?.path, reviewSourceThread?.id]);
   const reviewContextRef = useRef(reviewContext);
   reviewContextRef.current = reviewContext;
@@ -590,8 +730,13 @@ export const App: React.FC = () => {
     return set;
   }, [runtimes]);
 
-  const gitState = reviewProject?.gitEnabled && gitSnapshot?.projectId === reviewProject.id && gitSnapshot.path === reviewProject.path
-    ? gitSnapshot : undefined;
+  const gitState =
+    reviewProject?.gitEnabled &&
+    gitSnapshot &&
+    gitSnapshot.projectId === reviewProject.id &&
+    gitSnapshot.path === reviewProject.path
+      ? gitSnapshot
+      : undefined;
   const refreshGit = useCallback(async () => {
     const requestId = ++gitRequestId.current;
     if (!reviewProject?.gitEnabled) {
@@ -611,9 +756,37 @@ export const App: React.FC = () => {
     }
   }, [reviewProject?.gitEnabled, reviewProject?.id, reviewProject?.path]);
 
-  // Hydrate Pi / Codex / ACP session when switching active thread
+  const readThreadModelState = useCallback(async (threadId: string, preference?: ChatPreference) => {
+    const desktop = window.piDesktop;
+    const [initialState, modelsRes, initialLevels] = await Promise.all([
+      desktop?.rpcCommand(threadId, { type: 'get_state' }).catch(() => null),
+      desktop?.rpcCommand(threadId, { type: 'get_available_models' }).catch(() => null),
+      desktop?.rpcCommand(threadId, { type: 'get_available_thinking_levels' }).catch(() => null),
+    ]);
+    const models: PiModel[] = modelsRes?.models ?? [];
+    const levels: string[] | undefined = Array.isArray(initialLevels?.levels) ? initialLevels.levels : undefined;
+    if (!preference || !desktop) return { state: initialState, models, levels };
+    try {
+      const applied = await applyChatPreference(preference, models, initialState, levels,
+        (command) => desktop.rpcCommand(threadId, command));
+      return { ...applied, models };
+    } catch {
+      showToast('未能完整应用上次的模型或推理等级，继续使用当前 CLI 设置');
+      const [state, refreshedLevels] = await Promise.all([
+        desktop.rpcCommand(threadId, { type: 'get_state' }).catch(() => initialState),
+        desktop.rpcCommand(threadId, { type: 'get_available_thinking_levels' }).catch(() => null),
+      ]);
+      return { state, models, levels: Array.isArray(refreshedLevels?.levels) ? refreshedLevels.levels as string[] : undefined };
+    }
+  }, [showToast]);
+
+  // Hydrate Pi / Codex / ACP session when switching active thread.
   const hydrateThread = useCallback(
-    async (threadId: string, forceRestart = false, expectedEngine?: AgentEngine, freshThread = false) => {
+    async (threadId: string, forceRestart = false, expectedEngine?: AgentEngine, fresh?: {
+      connected?: boolean;
+      preference?: ChatPreference;
+      modelState?: Awaited<ReturnType<typeof readThreadModelState>>;
+    }) => {
       setHydratingThreadIds((prev) => ({ ...prev, [threadId]: true }));
       try {
         const engineId =
@@ -622,7 +795,7 @@ export const App: React.FC = () => {
           'pi';
 
         // Immediately paint cached messages from the local JSONL session file before spawning CLI
-        const cachedRes = freshThread ? null : await window.piDesktop
+        const cachedRes = fresh ? null : await window.piDesktop
           ?.readThreadCachedMessages(threadId)
           .catch(() => null);
         if (cachedRes?.messages && cachedRes.messages.length > 0) {
@@ -642,40 +815,26 @@ export const App: React.FC = () => {
           }
         }
 
-        await window.piDesktop?.connectThread(threadId, forceRestart);
-        const [stateRes, msgsRes, modelsRes, levelsRes, statsRes, cmdsRes] = await Promise.all([
-          window.piDesktop?.rpcCommand(threadId, { type: 'get_state' }).catch(() => null),
-          freshThread ? null : window.piDesktop?.rpcCommand(threadId, { type: 'get_messages' }).catch(() => null),
-          window.piDesktop?.rpcCommand(threadId, { type: 'get_available_models' }).catch(() => null),
-          window.piDesktop?.rpcCommand(threadId, { type: 'get_available_thinking_levels' }).catch(() => null),
-          window.piDesktop?.rpcCommand(threadId, { type: 'get_session_stats' }).catch(() => null),
+        if (!fresh?.connected) await window.piDesktop?.connectThread(threadId, forceRestart);
+        const [{ state: stateRes, models: nextModels, levels: rawLevels }, msgsRes, statsRes, cmdsRes] = await Promise.all([
+          fresh?.modelState ?? readThreadModelState(threadId, fresh?.preference),
+          fresh ? null : window.piDesktop?.rpcCommand(threadId, { type: 'get_messages' }).catch(() => null),
+          fresh ? null : window.piDesktop?.rpcCommand(threadId, { type: 'get_session_stats' }).catch(() => null),
           window.piDesktop?.rpcCommand(threadId, { type: 'get_commands' }).catch(() => null),
         ]);
 
-        const mappedMessages = msgsRes?.messages
-          ? mapPiAgentMessagesToUI(msgsRes.messages)
-          : null;
-
+        const mappedMessages = msgsRes?.messages ? mapPiAgentMessagesToUI(msgsRes.messages) : null;
         const nextModel = stateRes?.model ?? null;
-        const nextModels: PiModel[] = modelsRes?.models ?? [];
-        const matchedMeta = nextModel
-          ? nextModels.find(
-              (m: any) => m.provider === nextModel.provider && m.id === nextModel.id
-            )
-          : null;
+        const matchedMeta = matchingChatModel(nextModels, nextModel ?? undefined);
         const supportsReasoning = Boolean(nextModel?.reasoning || matchedMeta?.reasoning);
-        const rawLevels: string[] | undefined = Array.isArray(levelsRes?.levels)
-          ? levelsRes.levels
-          : undefined;
-        const resolvedLevels =
-          rawLevels && rawLevels.length > 1
-            ? rawLevels
-            : supportsReasoning
-              ? ['off', 'minimal', 'low', 'medium', 'high']
-              : rawLevels ?? ['off'];
+        const resolvedLevels = rawLevels?.length
+          ? rawLevels
+          : supportsReasoning
+            ? ['off', 'minimal', 'low', 'medium', 'high', ...(stateRes?.thinkingLevel === 'xhigh' ? ['xhigh'] : [])]
+            : ['off'];
 
         if (nextModels.length > 0) {
-          updateEngineModelsCache(engineId, nextModels, nextModel, resolvedLevels);
+          updateEngineModelsCache(engineId, nextModels, nextModel, resolvedLevels, stateRes?.thinkingLevel);
         }
 
         setRuntimes((prev) => {
@@ -688,11 +847,11 @@ export const App: React.FC = () => {
               messages: mappedMessages ?? existing.messages,
               currentModel: nextModel ?? existing.currentModel,
               thinkingLevel: stateRes?.thinkingLevel ?? existing.thinkingLevel ?? 'medium',
-              isStreaming: freshThread ? existing.isStreaming : Boolean(stateRes?.isStreaming),
-              isCompacting: Boolean(stateRes?.isCompacting),
+              isStreaming: fresh ? existing.isStreaming : Boolean(stateRes?.isStreaming),
+              isCompacting: fresh ? existing.isCompacting : Boolean(stateRes?.isCompacting),
               availableModels: nextModels.length > 0 ? nextModels : existing.availableModels,
               availableThinkingLevels: resolvedLevels,
-              stats: statsRes ?? null,
+              stats: fresh ? existing.stats : statsRes ?? null,
               commands: cmdsRes?.commands ?? [],
               loaded: true,
             },
@@ -711,7 +870,7 @@ export const App: React.FC = () => {
         setHydratingThreadIds((prev) => ({ ...prev, [threadId]: false }));
       }
     },
-    [showToast, updateEngineModelsCache]
+    [readThreadModelState, showToast, updateEngineModelsCache]
   );
 
   useEffect(() => {
@@ -923,8 +1082,15 @@ export const App: React.FC = () => {
               msg.text += sub.delta;
               addedChars = sub.delta.length;
             } else if (sub.type === 'text_end' && typeof sub.content === 'string') {
-              // Keep streamed text if multi-block or replace cleanly
-              if (!msg.text) msg.text = sub.content;
+              // Avoid re-inserting commentary text that was already flushed when a tool call began.
+              const trimmed = compactRunText(sub.content);
+              const alreadyFlushed = Boolean(
+                trimmed &&
+                  (msg.steps ?? []).some(
+                    (s) => s.kind === 'commentary' && compactRunText(s.text ?? '') === trimmed
+                  )
+              );
+              if (!msg.text && !alreadyFlushed) msg.text = sub.content;
             } else if (sub.type === 'thinking_delta' && typeof sub.delta === 'string') {
               msg.thinking = (msg.thinking ?? '') + sub.delta;
               appendThoughtStep(sub.delta);
@@ -932,20 +1098,30 @@ export const App: React.FC = () => {
             } else if (sub.type === 'toolcall_delta' && typeof sub.delta === 'string') {
               addedChars = sub.delta.length;
             } else if (sub.type === 'toolcall_start') {
-              const toolId = sub.id || `tool_${Date.now()}`;
-              const exists = msg.tools?.some((t) => t.id === toolId);
-              if (!exists) {
-                msg.tools = [
-                  ...(msg.tools ?? []),
-                  {
-                    id: toolId,
-                    name: sub.toolName || 'tool',
-                    args: {},
-                    status: 'running',
-                  },
-                ];
+              flushRunCommentary(msg);
+              const partialBlock =
+                Array.isArray(sub.partial?.content) && typeof sub.contentIndex === 'number'
+                  ? sub.partial.content[sub.contentIndex]
+                  : null;
+              const toolId = String(sub.id || partialBlock?.id || '').trim();
+              const toolName = String(sub.toolName || partialBlock?.name || '').trim();
+              // Only register a tool entry when we have a real tool call id & name; otherwise
+              // wait for toolcall_end / tool_execution_start to avoid orphaned placeholder rows.
+              if (toolId && toolName) {
+                const exists = msg.tools?.some((t) => t.id === toolId);
+                if (!exists) {
+                  msg.tools = [
+                    ...(msg.tools ?? []),
+                    {
+                      id: toolId,
+                      name: toolName,
+                      args: {},
+                      status: 'running',
+                    },
+                  ];
+                }
+                appendToolStep(toolId);
               }
-              appendToolStep(toolId);
             } else if (sub.type === 'toolcall_end' && sub.toolCall) {
               const tc = sub.toolCall;
               const idx = (msg.tools ?? []).findIndex((t) => t.id === tc.id);
@@ -1088,7 +1264,7 @@ export const App: React.FC = () => {
                 msg.text = extractTextFromContent(content.slice(lastToolIndex + 1));
               } else {
                 const finalText = extractTextFromContent(content);
-                if (finalText) msg.text = finalText;
+                if (finalText) msg.text = removeRunCommentaryEcho(finalText, msg.steps);
               }
               const finalThinking = extractThinkingFromContent(event.message.content);
               if (finalThinking && !msg.thinking) msg.thinking = finalThinking;
@@ -1247,11 +1423,17 @@ export const App: React.FC = () => {
       void refreshTurnChanges(threadId);
     });
 
+    const offActivateGuest = window.piDesktop?.onActivateBrowserGuest(() => {
+      setRightPanelTab('newtab');
+      setRightPanelOpen(true);
+    });
+
     return () => {
       offStatus?.();
       offEvent?.();
       offMedia?.();
       offTurnChanges?.();
+      offActivateGuest?.();
     };
   }, [refreshGit, refreshTurnChanges, showToast]);
 
@@ -1295,6 +1477,21 @@ export const App: React.FC = () => {
     setCreateProjectModalOpen(true);
   }, []);
 
+  const handleStartNewChat = useCallback(
+    (projectId?: string) => {
+      creatingDraftRequest.current = null;
+      setActiveSection('chat');
+      setRightPanelExpanded(false);
+      setIsDraftNewChat(true);
+      setDraftProjectId(projectId ?? null);
+      setDraftNewChatText('');
+      setAttachmentsByThread((prev) => ({ ...prev, '': EMPTY_ATTACHMENTS }));
+      setDraftPermissionMode(store?.settings.defaultPermissionMode ?? 'full');
+      setDraftEngine(preferredChatEngine(recentChatPreferencesRef.current, store?.settings));
+    },
+    [store?.settings]
+  );
+
   const handleCreateProject = useCallback(
     async (folderPath: string, customName?: string, createSubfolder?: boolean) => {
       const project = await window.piDesktop?.addProject(
@@ -1307,13 +1504,11 @@ export const App: React.FC = () => {
       if (isDraftNewChat) {
         setDraftProjectId(project.id);
       } else {
-        const thread = await window.piDesktop?.createThread(project.id, '新对话');
-        await refreshStore();
-        if (thread) selectThread(thread.id);
+        handleStartNewChat(project.id);
       }
       showToast(`已创建项目：${project.name}`);
     },
-    [isDraftNewChat, refreshStore, selectThread, showToast]
+    [handleStartNewChat, isDraftNewChat, refreshStore, showToast]
   );
 
   const handleDropFoldersToProjects = useCallback(
@@ -1339,21 +1534,6 @@ export const App: React.FC = () => {
       );
     },
     [isDraftNewChat, refreshStore, showToast]
-  );
-
-  const handleStartNewChat = useCallback(
-    (projectId?: string) => {
-      creatingDraftRequest.current = null;
-      setActiveSection('chat');
-      setRightPanelExpanded(false);
-      setIsDraftNewChat(true);
-      setDraftProjectId(projectId ?? null);
-      setDraftNewChatText('');
-      setAttachmentsByThread((prev) => ({ ...prev, '': EMPTY_ATTACHMENTS }));
-      setDraftPermissionMode(store?.settings.defaultPermissionMode ?? 'full');
-      setDraftEngine(store?.settings.defaultEngine ?? 'pi');
-    },
-    [store?.settings.defaultPermissionMode, store?.settings.defaultEngine]
   );
 
   const handleCreateThread = useCallback(
@@ -1465,12 +1645,43 @@ export const App: React.FC = () => {
     [refreshStore, selectThread, showToast]
   );
 
+  const handleArchiveThreadById = useCallback(
+    async (threadId: string) => {
+      await window.piDesktop?.archiveThread(threadId);
+      const next = await refreshStore();
+      if (activeThreadId === threadId) {
+        setActiveThreadId(next?.threads.find((t) => !t.archived)?.id ?? null);
+      }
+      showToast('已归档聊天，可在「设置 → 已归档的聊天」中随时恢复');
+    },
+    [activeThreadId, refreshStore, showToast]
+  );
+
+  const handleUnarchiveThreadById = useCallback(
+    async (threadId: string) => {
+      await window.piDesktop?.unarchiveThread(threadId);
+      await refreshStore();
+      showToast('已取消归档并恢复到项目列表');
+    },
+    [refreshStore, showToast]
+  );
+
+  const handleOpenArchivedThreadById = useCallback(
+    async (threadId: string) => {
+      await window.piDesktop?.unarchiveThread(threadId);
+      await refreshStore();
+      selectThread(threadId);
+      showToast('已恢复并打开该聊天');
+    },
+    [refreshStore, selectThread, showToast]
+  );
+
   const handleRemoveThreadById = useCallback(
     async (threadId: string) => {
       await window.piDesktop?.removeThread(threadId);
       const next = await refreshStore();
       if (activeThreadId === threadId) {
-        setActiveThreadId(next?.threads[0]?.id ?? null);
+        setActiveThreadId(next?.threads.find((t) => !t.archived)?.id ?? null);
       }
     },
     [activeThreadId, refreshStore]
@@ -1502,7 +1713,7 @@ export const App: React.FC = () => {
       } else if (mod && e.shiftKey && !e.altKey && key === 'a') {
         if (!isEditable && activeThreadId && !isDraftNewChat) {
           e.preventDefault();
-          handleRemoveThreadById(activeThreadId);
+          void handleArchiveThreadById(activeThreadId);
         }
       } else if (mod && e.shiftKey && key === 's') {
         e.preventDefault();
@@ -1524,6 +1735,11 @@ export const App: React.FC = () => {
         } else {
           setRightPanelExpanded((v) => !v);
         }
+      } else if (mod && !e.shiftKey && !e.altKey && key === 'k') {
+        e.preventDefault();
+        setActiveSection('chat');
+        setSidebarOpen(true);
+        setSidebarSearchRequested(true);
       } else if (mod && !e.shiftKey && !e.altKey && key === 'n') {
         e.preventDefault();
         handleStartNewChat();
@@ -1541,6 +1757,7 @@ export const App: React.FC = () => {
     activeThreadId,
     isDraftNewChat,
     handleForkThreadById,
+    handleArchiveThreadById,
     handleRemoveThreadById,
     handleStartNewChat,
     handleOpenCreateProjectModal,
@@ -1631,7 +1848,7 @@ export const App: React.FC = () => {
 
     const activeChatModel =
       isDraftNewChat || !activeThreadId
-        ? engineModelsCache[effectiveEngine]?.defaultModel ?? null
+        ? draftModel
         : runtimes[activeThreadId]?.currentModel ?? null;
 
     const trimmed = rawText.trim();
@@ -1881,7 +2098,12 @@ export const App: React.FC = () => {
     fullMessage: string,
     images: Array<{ type: string; data: string; mimeType: string }>,
     streamingBehavior?: 'steer' | 'followUp',
-    startFresh?: { engine: AgentEngine; pending: { cancelled: boolean } },
+    startFresh?: {
+      engine: AgentEngine;
+      pending: { cancelled: boolean };
+      preference?: ChatPreference;
+      title?: string;
+    },
   ) => {
     // Optimistically append user message
     const userMsg: UIMessage = {
@@ -1901,25 +2123,42 @@ export const App: React.FC = () => {
           messages: [...cur.messages, userMsg],
           isStreaming: true,
           runStartedAt: cur.isStreaming ? cur.runStartedAt ?? userMsg.timestamp : userMsg.timestamp,
+          preparingPrompt: Boolean(startFresh),
           telemetry: cur.isStreaming ? cur.telemetry : startTelemetry(userMsg.timestamp, cur.telemetry),
         },
       };
     });
 
     try {
-      if (startFresh) {
-        await hydrateThread(threadId, false, startFresh.engine, true);
-        if (startFresh.pending.cancelled) return;
-        startingFirstPrompts.current.delete(threadId);
-      }
       const cmd: Record<string, any> = {
         type: 'prompt',
         message: fullMessage,
       };
       if (images.length > 0) cmd.images = images;
       if (streamingBehavior) cmd.streamingBehavior = streamingBehavior;
-      await window.piDesktop?.rpcCommand(threadId, cmd, 30_000);
+      const send = () => window.piDesktop?.rpcCommand(threadId, cmd, 30_000);
+      if (!startFresh) {
+        await send();
+        return;
+      }
+      const { pending, engine, preference, title } = startFresh;
+      await sendPreparedPrompt(pending, async () => {
+        await window.piDesktop?.connectThread(threadId);
+        if (!pending.cancelled && (preference?.model || preference?.thinkingLevel)) {
+          return readThreadModelState(threadId, preference);
+        }
+      }, () => {
+        setRuntimes((prev) => ({ ...prev, [threadId]: { ...prev[threadId], preparingPrompt: false } }));
+        startingFirstPrompts.current.delete(threadId);
+        return send();
+      }, (modelState) => {
+        void hydrateThread(threadId, false, engine, { connected: true, modelState });
+        if (title && !pending.cancelled) {
+          void window.piDesktop?.rpcCommand(threadId, { type: 'set_session_name', name: title }).catch(() => {});
+        }
+      });
     } catch (err: any) {
+      if (startFresh?.pending.cancelled) return;
       showToast(`发送失败：${err?.message || String(err)}`);
       setRuntimes((prev) => {
         const cur = prev[threadId] ?? createEmptyRuntimeData();
@@ -1929,6 +2168,7 @@ export const App: React.FC = () => {
             ...cur,
             isStreaming: false,
             runStartedAt: undefined,
+            preparingPrompt: false,
             telemetry: settleTelemetry(Date.now(), cur.telemetry),
             messages: [
               ...cur.messages,
@@ -1958,15 +2198,15 @@ export const App: React.FC = () => {
     if (isDraftNewChat || !activeThreadId || !activeThread) {
       if (creatingDraftRequest.current) return false;
       const targetProjId =
-        draftProjectId ?? (store?.projects.length === 1 ? store.projects[0].id : null);
+        draftProjectId ??
+        (store?.projects.length === 1
+          ? store.projects[0].id
+          : (store?.projects.length ?? 0) === 0
+            ? STANDALONE_CONVERSATIONS_PROJECT_ID
+            : null);
       if (!targetProjId) {
-        if ((store?.projects.length ?? 0) === 0) {
-          setCreateProjectModalOpen(true);
-          showToast('请先创建一个本地项目文件夹');
-        } else {
-          setProjectPickerOpenSignal((n) => n + 1);
-          showToast('请先在上方「选择项目」中选择工作目录');
-        }
+        setProjectPickerOpenSignal((n) => n + 1);
+        showToast('请先在上方选择「独立对话」或一个本地项目');
         return false;
       }
 
@@ -2009,10 +2249,14 @@ export const App: React.FC = () => {
           if (creatingDraftRequest.current === request) selectThread(created.id);
         };
 
+        const preference = draftPreference;
         if (mediaDirective) {
           const generation = executeMediaGenerationInThread(created.id, text.trim(), attachments, mediaDirective);
+          startingFirstPrompts.current.set(created.id, { cancelled: false, media: true });
+          const hydration = hydrateThread(created.id, false, created.engine ?? 'pi', { preference })
+            .finally(() => { startingFirstPrompts.current.delete(created.id); });
           openCreatedThread();
-          await generation;
+          await Promise.all([generation, hydration]);
           return;
         }
 
@@ -2025,66 +2269,14 @@ export const App: React.FC = () => {
           .filter((a) => a.kind === 'image' && a.base64)
           .map((a) => ({ type: 'image', data: a.base64!, mimeType: a.mimeType || 'image/png' }));
 
-        const userMsg: UIMessage = {
-          id: `user_${Date.now()}`,
-          role: 'user',
-          text: fullMessage,
-          images: images.map((img) => ({ data: img.data, mimeType: img.mimeType })),
-          timestamp: Date.now(),
-        };
-        setRuntimes((prev) => {
-          const cur = prev[created.id] ?? createEmptyRuntimeData();
-          return {
-            ...prev,
-            [created.id]: {
-              ...cur,
-              messages: [...cur.messages, userMsg],
-              isStreaming: true,
-              runStartedAt: userMsg.timestamp,
-              telemetry: startTelemetry(userMsg.timestamp, cur.telemetry),
-            },
-          };
-        });
-
-        const pendingPrompt = { cancelled: false };
-        startingFirstPrompts.current.set(created.id, pendingPrompt);
-        openCreatedThread();
+        const pending = { cancelled: false };
+        startingFirstPrompts.current.set(created.id, pending);
         try {
-          await hydrateThread(created.id, false, created.engine ?? 'pi', true);
-          if (pendingPrompt.cancelled) return;
-          await window.piDesktop
-            ?.rpcCommand(created.id, { type: 'set_session_name', name: autoTitle })
-            .catch(() => {});
-          if (pendingPrompt.cancelled) return;
-          const cmd: Record<string, any> = { type: 'prompt', message: fullMessage };
-          if (images.length > 0) cmd.images = images;
-          startingFirstPrompts.current.delete(created.id);
-          await window.piDesktop?.rpcCommand(created.id, cmd, 30_000);
-        } catch (err: any) {
-          showToast(`发送失败：${err?.message || String(err)}`);
-          setRuntimes((prev) => {
-            const cur = prev[created.id] ?? createEmptyRuntimeData();
-            return {
-              ...prev,
-              [created.id]: {
-                ...cur,
-                isStreaming: false,
-                runStartedAt: undefined,
-                telemetry: settleTelemetry(Date.now(), cur.telemetry),
-                messages: [
-                  ...cur.messages,
-                  {
-                    id: `err_${Date.now()}`,
-                    role: 'assistant',
-                    text: '',
-                    isError: true,
-                    errorMessage: err?.message || String(err),
-                    timestamp: Date.now(),
-                  },
-                ],
-              },
-            };
+          const sent = sendThreadPrompt(created.id, fullMessage, images, undefined, {
+            engine: created.engine ?? 'pi', pending, preference, title: autoTitle,
           });
+          openCreatedThread();
+          await sent;
         } finally {
           startingFirstPrompts.current.delete(created.id);
         }
@@ -2101,22 +2293,20 @@ export const App: React.FC = () => {
         .filter((a) => a.kind === 'image' && a.base64)
         .map((a) => ({ type: 'image', data: a.base64!, mimeType: a.mimeType || 'image/png' }));
 
-      // Auto-title thread from first message
-      if (activeThread.title === '新对话' && text.trim()) {
+      const sent = mediaDirective
+        ? executeMediaGenerationInThread(activeThreadId, fullMessage, attachments, mediaDirective)
+        : sendThreadPrompt(activeThreadId, fullMessage, images, streamingBehavior);
+
+      if (activeThread.title === '新对话' && text.trim() && !streamingBehavior) {
         const autoTitle = text.trim().replace(/\s+/g, ' ').slice(0, 34);
-        await window.piDesktop?.updateThread(activeThread.id, { title: autoTitle });
-        await window.piDesktop
-          ?.rpcCommand(activeThread.id, { type: 'set_session_name', name: autoTitle })
+        void window.piDesktop?.updateThread(activeThread.id, { title: autoTitle })
+          .then(() => {
+            void refreshStore();
+            return window.piDesktop?.rpcCommand(activeThread.id, { type: 'set_session_name', name: autoTitle });
+          })
           .catch(() => {});
-        refreshStore();
       }
-
-      if (mediaDirective) {
-        await executeMediaGenerationInThread(activeThreadId, fullMessage, attachments, mediaDirective);
-        return;
-      }
-
-      await sendThreadPrompt(activeThreadId, fullMessage, images, streamingBehavior);
+      await sent;
     })();
   };
 
@@ -2218,6 +2408,11 @@ export const App: React.FC = () => {
   const handleAbort = async () => {
     if (!activeThreadId) return;
     const pendingPrompt = startingFirstPrompts.current.get(activeThreadId);
+    if (pendingPrompt?.media) {
+      await window.piDesktop?.cancelMediaGeneration(activeThreadId).catch(() => {});
+      showToast('已请求中止当前运行');
+      return;
+    }
     if (pendingPrompt) {
       pendingPrompt.cancelled = true;
       setRuntimes((prev) => {
@@ -2229,6 +2424,7 @@ export const App: React.FC = () => {
             ...current,
             isStreaming: false,
             runStartedAt: undefined,
+            preparingPrompt: false,
             telemetry: settleTelemetry(Date.now(), current.telemetry),
           },
         };
@@ -2249,7 +2445,12 @@ export const App: React.FC = () => {
   };
 
   const handleSelectModel = async (provider: string, modelId: string) => {
-    if (!activeThreadId) return;
+    const chosen = { provider, id: modelId };
+    if (isDraftNewChat || !activeThreadId) {
+      rememberChatPreference(draftEngine, { model: chosen });
+      return;
+    }
+    const engine = activeThread?.engine ?? 'pi';
     try {
       const model = await window.piDesktop?.rpcCommand(activeThreadId, {
         type: 'set_model',
@@ -2290,6 +2491,12 @@ export const App: React.FC = () => {
           },
         };
       });
+      if (sameChatModel(stateRes?.model ?? model, chosen)) {
+        rememberChatPreference(engine, {
+          model: chosen,
+          ...(stateRes?.thinkingLevel ? { thinkingLevel: stateRes.thinkingLevel } : {}),
+        });
+      }
       showToast(`已切换模型：${model?.name || modelId}`);
     } catch (err: any) {
       showToast(`切换模型失败：${err?.message || String(err)}`);
@@ -2297,7 +2504,14 @@ export const App: React.FC = () => {
   };
 
   const handleSelectThinking = async (level: string) => {
-    if (!activeThreadId) return;
+    if (isDraftNewChat || !activeThreadId) {
+      rememberChatPreference(draftEngine, {
+        thinkingLevel: level,
+        ...(draftModel ? { model: { provider: draftModel.provider, id: draftModel.id } } : {}),
+      });
+      return;
+    }
+    const engine = activeThread?.engine ?? 'pi';
     try {
       await window.piDesktop?.rpcCommand(activeThreadId, {
         type: 'set_thinking_level',
@@ -2315,6 +2529,11 @@ export const App: React.FC = () => {
             thinkingLevel: stateRes?.thinkingLevel ?? level,
           },
         };
+      });
+      const selected = stateRes?.model ?? runtimes[activeThreadId]?.currentModel;
+      rememberChatPreference(engine, {
+        thinkingLevel: stateRes?.thinkingLevel ?? level,
+        ...(selected ? { model: { provider: selected.provider, id: selected.id } } : {}),
       });
     } catch (err: any) {
       showToast(`切换思考强度失败：${err?.message || String(err)}`);
@@ -2377,10 +2596,9 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleEditUserMessage = async (
+  const handleRequestUndoMessage = async (
     messageIndex: number,
-    userMessageIndex: number,
-    nextText: string
+    userMessageIndex: number
   ) => {
     if (!activeThreadId) return;
     const threadId = activeThreadId;
@@ -2389,95 +2607,147 @@ export const App: React.FC = () => {
     const origMsg = curRuntime.messages[messageIndex];
     if (!origMsg || origMsg.role !== 'user') return;
 
-    const trimmed = nextText.trim();
-    const preservedImages = origMsg.images ?? [];
-    if (!trimmed && preservedImages.length === 0) return;
+    const invocation = nativeSkillInvocation(origMsg.text);
+    const displayText = invocation
+      ? [`/skill:${invocation[1]}`, invocation[3]].filter(Boolean).join(' ')
+      : origMsg.text;
+    const removedCount = Math.max(0, curRuntime.messages.length - messageIndex - 1);
+
+    setUndoConfirm({
+      threadId,
+      messageIndex,
+      userMessageIndex,
+      messageTimestamp: origMsg.timestamp,
+      rawText: origMsg.text,
+      displayText,
+      images: origMsg.images ?? [],
+      removedCount,
+      loading: true,
+      submitting: false,
+      reversibleFiles: [],
+      unreversibleFiles: [],
+      revertFiles: true,
+    });
 
     try {
-      if (curRuntime.isStreaming) {
-        await window.piDesktop?.rpcCommand(threadId, { type: 'abort' }).catch(() => {});
-      }
+      const inspected = await window.piDesktop?.inspectThreadUndo(threadId, origMsg.timestamp);
+      const reversibleFiles = inspected?.reversibleFiles ?? [];
+      const unreversibleFiles = inspected?.unreversibleFiles ?? [];
+      setUndoConfirm((prev) =>
+        prev &&
+        prev.threadId === threadId &&
+        prev.messageIndex === messageIndex &&
+        prev.messageTimestamp === origMsg.timestamp
+          ? {
+              ...prev,
+              loading: false,
+              reversibleFiles,
+              unreversibleFiles,
+              revertFiles: reversibleFiles.length > 0,
+            }
+          : prev
+      );
+    } catch {
+      setUndoConfirm((prev) =>
+        prev && prev.threadId === threadId && prev.messageIndex === messageIndex
+          ? { ...prev, loading: false, revertFiles: false }
+          : prev
+      );
+    }
+  };
 
-      // Resolve the Pi session fork point right before this user message
-      const forkRes = await window.piDesktop
-        ?.rpcCommand(threadId, { type: 'get_fork_messages' })
-        .catch(() => null);
-      const forkPoints: Array<{ entryId: string; text: string }> = Array.isArray(forkRes?.messages)
-        ? forkRes.messages
-        : [];
+  const handleConfirmUndo = async () => {
+    const req = undoConfirm;
+    if (!req || req.loading || req.submitting) return;
+    const {
+      threadId,
+      messageIndex,
+      userMessageIndex,
+      messageTimestamp,
+      rawText,
+      displayText,
+      images,
+      reversibleFiles,
+      revertFiles,
+    } = req;
 
-      let targetEntryId: string | undefined = forkPoints[userMessageIndex]?.entryId;
-      if (!targetEntryId && forkPoints.length > 0) {
-        const origNorm = origMsg.text.trim();
-        for (let i = forkPoints.length - 1; i >= 0; i--) {
-          if (forkPoints[i].text.trim() === origNorm) {
-            targetEntryId = forkPoints[i].entryId;
-            break;
-          }
-        }
-      }
-
-      if (targetEntryId) {
-        const res = await window.piDesktop?.rpcCommand(threadId, {
-          type: 'fork',
-          entryId: targetEntryId,
-        });
-        if (res?.cancelled) return;
-      } else if (userMessageIndex === 0) {
-        await window.piDesktop?.rpcCommand(threadId, { type: 'new_session' });
-      } else {
-        showToast('未能定位该历史消息的回退节点，请先刷新会话后重试');
+    setUndoConfirm((prev) => (prev ? { ...prev, submitting: true } : null));
+    try {
+      const res = await window.piDesktop?.undoThreadToMessage(threadId, {
+        userMessageIndex,
+        messageTimestamp,
+        messageText: rawText,
+        revertFiles: revertFiles && reversibleFiles.length > 0,
+      });
+      if (res?.cancelled) {
+        setUndoConfirm(null);
         return;
       }
 
-      const now = Date.now();
-      const editedMsg: UIMessage = {
-        id: `user_${now}`,
-        role: 'user',
-        text: trimmed,
-        images: preservedImages,
-        timestamp: now,
-      };
-
       setRuntimes((prev) => {
         const cur = prev[threadId] ?? createEmptyRuntimeData();
         return {
           ...prev,
           [threadId]: {
             ...cur,
-            messages: [...cur.messages.slice(0, messageIndex), editedMsg],
-            isStreaming: true,
-            runStartedAt: now,
-            telemetry: startTelemetry(now),
-          },
-        };
-      });
-
-      const cmd: Record<string, any> = { type: 'prompt', message: trimmed };
-      if (preservedImages.length > 0) {
-        cmd.images = preservedImages.map((img) => ({
-          type: 'image',
-          data: img.data,
-          mimeType: img.mimeType || 'image/png',
-        }));
-      }
-      await window.piDesktop?.rpcCommand(threadId, cmd, 30_000);
-    } catch (err: any) {
-      showToast(`重新发送失败：${err?.message || String(err)}`);
-      setRuntimes((prev) => {
-        const cur = prev[threadId] ?? createEmptyRuntimeData();
-        return {
-          ...prev,
-          [threadId]: {
-            ...cur,
+            messages: cur.messages.slice(0, messageIndex),
             isStreaming: false,
             runStartedAt: undefined,
+            queuedSteering: [],
+            queuedFollowUp: [],
             telemetry: settleTelemetry(Date.now(), cur.telemetry),
           },
         };
       });
+
+      setDraftByThread((prev) => ({ ...prev, [threadId]: displayText }));
+      const restoredAttachments: AttachmentItem[] = images.map((img, idx) => ({
+        name: img.name || `image-${idx + 1}.png`,
+        path: img.filePath || img.name || `image-${idx + 1}.png`,
+        kind: 'image',
+        mimeType: img.mimeType || 'image/png',
+        base64: img.data,
+      }));
+      setAttachmentsByThread((prev) => ({ ...prev, [threadId]: restoredAttachments }));
+      setComposerFocusSignal((n) => n + 1);
+      setUndoConfirm(null);
+
+      void refreshTurnChanges(threadId);
+      void refreshGit();
+
+      const revertedTotal = (res?.restoredCount ?? 0) + (res?.deletedCount ?? 0);
+      if (revertedTotal > 0) {
+        showToast(`已撤回到此处，并还原了 ${revertedTotal} 个文件改动`);
+      } else {
+        showToast('已撤回到此处，原消息已放回输入框');
+      }
+    } catch (err: any) {
+      showToast(`撤回失败：${err?.message || String(err)}`);
+      setUndoConfirm((prev) => (prev ? { ...prev, submitting: false } : null));
     }
   };
+
+  useEffect(() => {
+    if (!undoConfirm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !undoConfirm.submitting) {
+        e.preventDefault();
+        setUndoConfirm(null);
+      } else if (
+        e.key === 'Enter' &&
+        !e.isComposing &&
+        !undoConfirm.loading &&
+        !undoConfirm.submitting
+      ) {
+        const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+        if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
+        e.preventDefault();
+        void handleConfirmUndo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [undoConfirm]);
 
   const handleCloneThread = async () => {
     if (!activeThreadId) return;
@@ -2550,6 +2820,7 @@ export const App: React.FC = () => {
 
     // 2. Persist engine change & connect new CLI in background without blocking UI
     await window.piDesktop?.updateThread(activeThreadId, { engine: nextEngine });
+    rememberChatPreference(nextEngine);
     await hydrateThread(activeThreadId, true, nextEngine);
     void refreshStore();
   };
@@ -2623,20 +2894,21 @@ export const App: React.FC = () => {
 
   const currentRuntime = useMemo(() => {
     if (isDraftNewChat || !activeThreadId) {
-      const cached = engineModelsCache[draftEngine];
-      if (cached) {
-        return {
-          ...createEmptyRuntimeData(),
-          availableModels: cached.models,
-          currentModel: cached.defaultModel,
-          availableThinkingLevels: cached.thinkingLevels,
-          loaded: true,
-        };
-      }
-      return createEmptyRuntimeData();
+      const runtime = createEmptyRuntimeData();
+      const levels = draftThinkingLevels(draftModel, draftCache?.defaultModel ?? null,
+        draftCache?.thinkingLevels ?? runtime.availableThinkingLevels, draftPreference);
+      return {
+        ...runtime,
+        availableModels: draftCache?.models ?? [],
+        currentModel: draftModel,
+        thinkingLevel: [draftPreference?.thinkingLevel, draftCache?.thinkingLevel, runtime.thinkingLevel]
+          .find((level): level is string => Boolean(level && levels.includes(level))) ?? levels[0] ?? runtime.thinkingLevel,
+        availableThinkingLevels: levels,
+        loaded: Boolean(draftCache),
+      };
     }
     return runtimes[activeThreadId] ?? createEmptyRuntimeData();
-  }, [isDraftNewChat, activeThreadId, draftEngine, engineModelsCache, runtimes]);
+  }, [isDraftNewChat, activeThreadId, draftModel, draftCache, draftPreference, runtimes]);
 
   const isCurrentModelsSyncing = Boolean(
     !isDraftNewChat && activeThreadId && hydratingThreadIds[activeThreadId]
@@ -2749,6 +3021,7 @@ export const App: React.FC = () => {
             userDisplayName={store?.settings.userDisplayName ?? 'Workspace'}
             userInitials={store?.settings.userInitials ?? 'PI'}
             enabledSkillsCount={enabledSkillsCount}
+            archivedThreadsCount={store?.threads.filter((t) => Boolean(t.archived)).length ?? 0}
             agentTeamEnabled={Boolean(store?.settings.agentTeamEnabled)}
           />
         ) : activeSection === 'plugins' ? (
@@ -2781,6 +3054,8 @@ export const App: React.FC = () => {
             streamingThreadIds={streamingThreadIds}
             enabledPluginCount={enabledPluginCount}
             renameRequest={renameRequest}
+            searchRequested={sidebarSearchRequested}
+            onSearchRequestHandled={() => setSidebarSearchRequested(false)}
             onSelectThread={(id) => selectThread(id)}
             onNewChat={() => handleStartNewChat()}
             onCreateThread={handleCreateThread}
@@ -2816,7 +3091,7 @@ export const App: React.FC = () => {
               await window.piDesktop?.removeProject(id);
               const next = await refreshStore();
               if (activeProject?.id === id) {
-                setActiveThreadId(next?.threads[0]?.id ?? null);
+                setActiveThreadId(next?.threads.find((t) => !t.archived)?.id ?? null);
               }
               if (draftProjectId === id) {
                 setDraftProjectId(null);
@@ -2825,6 +3100,7 @@ export const App: React.FC = () => {
             onTogglePinThread={handleTogglePinThread}
             onRenameThread={handleRenameThread}
             onForkThread={handleForkThreadById}
+            onArchiveThread={handleArchiveThreadById}
             onRemoveThread={handleRemoveThreadById}
             onOpenSkills={openPlugins}
             onOpenSettings={() => openSettingsAt('account')}
@@ -2914,6 +3190,9 @@ export const App: React.FC = () => {
                 else skillOverrides[skillId] = value;
                 await window.piDesktop.updateProject(projectId, { skillOverrides });
               }}
+              onUnarchiveThread={handleUnarchiveThreadById}
+              onOpenArchivedThread={handleOpenArchivedThreadById}
+              onDeleteThread={handleRemoveThreadById}
               onNotify={showToast}
             />
           ) : activeSection === 'automations' ? (
@@ -2949,7 +3228,10 @@ export const App: React.FC = () => {
                   onSelectDraftProject={(pid) => setDraftProjectId(pid)}
                   onTriggerProjectPicker={() => setProjectPickerOpenSignal((n) => n + 1)}
                   onChangeDraftPermissionMode={(m) => setDraftPermissionMode(m)}
-                  onChangeDraftEngine={(eng) => setDraftEngine(eng)}
+                  onChangeDraftEngine={(eng) => {
+                    setDraftEngine(eng);
+                    rememberChatPreference(eng);
+                  }}
                   onSwitchThreadEngine={handleSwitchThreadEngine}
                   onOpenAgentProviders={handleOpenAgentProviders}
                   runtime={currentRuntime}
@@ -2964,6 +3246,8 @@ export const App: React.FC = () => {
                   rightPanelOpen={rightPanelOpen}
                   enabledSkillsCount={enabledSkillsCount}
                   agentTeamEnabled={Boolean(store?.settings.agentTeamEnabled)}
+                  queuedMessageMode={store?.settings.queuedMessageMode ?? 'steer'}
+                  sendMessageShortcut={store?.settings.sendMessageShortcut ?? 'enter'}
                   onToggleAgentTeam={async (enabled) => {
                     setStore((prev) =>
                       prev
@@ -3001,7 +3285,7 @@ export const App: React.FC = () => {
                   onDeleteThread={async (id) => {
                     await window.piDesktop?.removeThread(id);
                     const next = await refreshStore();
-                    setActiveThreadId(next?.threads[0]?.id ?? null);
+                    setActiveThreadId(next?.threads.find((t) => !t.archived)?.id ?? null);
                   }}
                   onCloneThread={handleCloneThread}
                   onExportHtml={handleExportHtml}
@@ -3047,7 +3331,8 @@ export const App: React.FC = () => {
                   onSelectThinking={handleSelectThinking}
                   onCompact={handleCompact}
                   onBranchToNewChat={handleBranchToNewChat}
-                  onEditUserMessage={handleEditUserMessage}
+                  onRequestUndoMessage={handleRequestUndoMessage}
+                  composerFocusSignal={composerFocusSignal}
                   onRespondExtensionUI={handleRespondExtensionUI}
                   onCopyText={(text) => {
                     navigator.clipboard?.writeText(text).catch(() => {});
@@ -3091,6 +3376,7 @@ export const App: React.FC = () => {
                 ref={rightPanelRef}
                 open={rightPanelOpen}
                 width={rightPanelWidth}
+                isResizing={resizingPane === 'right'}
                 expanded={rightPanelExpanded}
                 onToggleExpand={() => setRightPanelExpanded((v) => !v)}
                 activeTab={rightPanelTab}
@@ -3151,6 +3437,126 @@ export const App: React.FC = () => {
         onCreate={handleCreateProject}
         onNotify={showToast}
       />
+
+      {undoConfirm && (
+        <div
+          className="undo-confirm-backdrop"
+          onClick={() => {
+            if (!undoConfirm.submitting) setUndoConfirm(null);
+          }}
+        >
+          <div
+            className="undo-confirm-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="undo-confirm-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="undo-confirm-header">
+              <h3 id="undo-confirm-title" className="undo-confirm-title">
+                确认撤回
+              </h3>
+              <button
+                type="button"
+                className="undo-confirm-close"
+                disabled={undoConfirm.submitting}
+                onClick={() => setUndoConfirm(null)}
+                aria-label="关闭"
+              >
+                <X size={16} strokeWidth={1.75} />
+              </button>
+            </div>
+
+            <p className="undo-confirm-desc">
+              {undoConfirm.loading || undoConfirm.reversibleFiles.length > 0
+                ? '确认此撤回操作将执行以下变更：'
+                : undoConfirm.removedCount > 0
+                  ? `确认后将撤回这条消息及其后的 ${undoConfirm.removedCount} 条对话记录，并将原消息放回输入框。`
+                  : '确认后将撤回这条消息，并将原消息放回输入框。'}
+            </p>
+
+            {undoConfirm.loading ? (
+              <p className="undo-confirm-note">正在检查该节点之后的文件改动…</p>
+            ) : undoConfirm.reversibleFiles.length > 0 ? (
+              <div className="undo-confirm-files-section">
+                <label className="undo-confirm-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={undoConfirm.revertFiles}
+                    disabled={undoConfirm.submitting}
+                    onChange={(e) =>
+                      setUndoConfirm((prev) =>
+                        prev ? { ...prev, revertFiles: e.target.checked } : null
+                      )
+                    }
+                  />
+                  <span className={`undo-confirm-check-box ${undoConfirm.revertFiles ? 'is-checked' : ''}`} aria-hidden="true">
+                    {undoConfirm.revertFiles && <Check size={11.5} strokeWidth={2.75} />}
+                  </span>
+                  <span>还原文件改动</span>
+                </label>
+
+                <div
+                  className={`undo-confirm-file-list ${
+                    undoConfirm.revertFiles ? '' : 'is-muted'
+                  } ${undoConfirm.reversibleFiles.length > 6 ? 'is-scrollable' : ''}`}
+                >
+                  {undoConfirm.reversibleFiles.map((file) => (
+                    <div key={file.path} className="undo-confirm-file-row" title={file.path}>
+                      <span className="undo-confirm-file-ico-slot">
+                        {renderUndoFileIcon(file.path)}
+                      </span>
+                      <span className="undo-confirm-file-name">
+                        {undoFileBasename(file.path)}
+                      </span>
+                      <span className="undo-confirm-file-stats">
+                        {file.action === 'delete' ? (
+                          <span className="undo-stat-del">删除</span>
+                        ) : typeof file.added === 'number' || typeof file.removed === 'number' ? (
+                          <>
+                            <span className="undo-stat-add">+{file.added ?? 0}</span>
+                            <span className="undo-stat-del">-{file.removed ?? 0}</span>
+                          </>
+                        ) : (
+                          <span className="undo-stat-add">恢复</span>
+                        )}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {!undoConfirm.loading && undoConfirm.unreversibleFiles.length > 0 && (
+              <p className="undo-confirm-note">
+                另有 {undoConfirm.unreversibleFiles.length} 个旧版本会话或二进制文件未保存快照，将保持现状。
+              </p>
+            )}
+
+            <div className="undo-confirm-actions">
+              <button
+                type="button"
+                className="undo-confirm-cancel"
+                disabled={undoConfirm.submitting}
+                onClick={() => setUndoConfirm(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="undo-confirm-submit"
+                disabled={undoConfirm.loading || undoConfirm.submitting}
+                onClick={() => void handleConfirmUndo()}
+              >
+                <span>{undoConfirm.submitting ? '正在撤回…' : '确认'}</span>
+                {!undoConfirm.submitting && (
+                  <CornerDownLeft size={13} strokeWidth={2} aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && <div className="toast-banner">{toast}</div>}
     </div>

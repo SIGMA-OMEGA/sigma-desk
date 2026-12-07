@@ -10,9 +10,17 @@ function render(state) {
   }
   form.hidden = state.paired;
   disconnect.hidden = !state.paired;
-  statusLine.textContent = state.paired
-    ? state.online ? '已连接 · ' + state.profile : '已配对。打开 Sigma Desk 后会自动重连。'
-    : '在 Sigma Desk 浏览器设置中生成连接码。';
+  if (!state.paired) {
+    statusLine.textContent = '在 Sigma Desk 浏览器设置中生成连接码。';
+    return;
+  }
+  if (state.online) {
+    statusLine.textContent = '已连接 · ' + state.profile;
+  } else if (state.statusError && /解除配对|撤销|未通过验证/.test(state.statusError)) {
+    statusLine.textContent = state.statusError;
+  } else {
+    statusLine.textContent = '已配对。打开 Sigma Desk 后会自动重连。';
+  }
 }
 
 async function send(message) {

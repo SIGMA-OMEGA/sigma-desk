@@ -76,6 +76,77 @@ interface PiConfigManagerProps {
   onNotify: (msg: string) => void;
 }
 
+function localizeOAuthText(raw?: string): string {
+  if (!raw) return '';
+  const text = raw.trim();
+  if (!text || /[\u4e00-\u9fa5]/.test(text)) return text;
+  if (/^A browser window should open/i.test(text)) {
+    return '已自动打开浏览器授权页面，请在浏览器中完成登录。';
+  }
+  if (/^Continue in your browser/i.test(text)) {
+    return '请在打开的浏览器页面中继续完成授权。';
+  }
+  if (/copy the code Anthropic shows/i.test(text)) {
+    return '请在浏览器中完成登录，然后复制页面显示的授权码并粘贴到下方。';
+  }
+  if (/Complete (?:login|sign-in) in your browser\. If/i.test(text)) {
+    return '请在浏览器中完成登录；如果未能自动跳转回本机，可将最终回调链接粘贴到下方。';
+  }
+  if (/Complete (?:login|sign-in) in your browser, or paste/i.test(text)) {
+    return '浏览器授权完成后将自动同步；若未自动跳转，可在此粘贴授权码或回调链接：';
+  }
+  if (/Paste the code Anthropic shows/i.test(text)) {
+    return '请粘贴登录后页面显示的授权码：';
+  }
+  if (/GitHub Enterprise URL\/domain/i.test(text)) {
+    return 'GitHub Enterprise 域名（使用 github.com 请留空直接点提交）：';
+  }
+  if (/^Select .+ login method/i.test(text) || /^Sign in to /i.test(text)) {
+    return '请选择登录方式：';
+  }
+  if (/Exchanging authorization code for an API key/i.test(text)) {
+    return '正在获取 API 密钥…';
+  }
+  if (/Exchanging authorization code for tokens/i.test(text)) {
+    return '正在交换授权令牌…';
+  }
+  if (/Enabling Meta Model API access/i.test(text)) {
+    return '正在启用 Meta 模型访问权限…';
+  }
+  if (/Enabling models/i.test(text)) {
+    return '正在启用可用模型…';
+  }
+  if (/Listening for .*OAuth callback/i.test(text)) {
+    return '正在本地等待浏览器授权回调…';
+  }
+  if (/authorization expired|device code expired/i.test(text)) {
+    return '授权已过期，请重新点击登录。';
+  }
+  if (/was denied/i.test(text)) {
+    return '授权已被取消或拒绝，请重试。';
+  }
+  if (/Missing authorization code/i.test(text)) {
+    return '未识别到有效的授权码，请检查输入内容后重试。';
+  }
+  return text;
+}
+
+function localizeOAuthPlaceholder(raw?: string): string {
+  if (!raw) return '若浏览器未自动跳转，可在此粘贴授权码或回调链接';
+  const text = raw.trim();
+  if (/[\u4e00-\u9fa5]/.test(text)) return text;
+  if (/^https?:\/\/localhost/i.test(text)) {
+    return '若浏览器未自动跳转，可在此粘贴授权码或回调链接';
+  }
+  if (text === 'code#state') {
+    return '粘贴授权码（格式如 code#state）';
+  }
+  if (/ghe\.com/i.test(text)) {
+    return '留空默认使用 github.com，企业版请填写域名';
+  }
+  return text;
+}
+
 const OAUTH_PROVIDERS = [
   {
     id: 'openai-codex',
@@ -317,6 +388,26 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
   const [sourceErr, setSourceErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // Active Pi OAuth browser login flow state
+  const [oauthFlow, setOauthFlow] = useState<{
+    provider: string;
+    status: 'starting' | 'waiting' | 'error';
+    authUrl?: string;
+    instructions?: string;
+    verificationUri?: string;
+    userCode?: string;
+    info?: string;
+    error?: string;
+    prompt?: {
+      promptId: string;
+      promptType: string;
+      message: string;
+      placeholder?: string;
+      options?: Array<{ id: string; label: string; description?: string }>;
+    };
+  } | null>(null);
+  const [oauthPromptDraft, setOauthPromptDraft] = useState('');
+
   const modelsDirtyRef = useRef(false);
   const sourceDirtyRef = useRef(false);
   const sourceFileRef = useRef<PiConfigFileName>(sourceFile);
@@ -428,8 +519,78 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
     const onFocus = () => {
       reloadAll(true, true);
     };
+    const offStoreChanged = window.piDesktop?.onStoreChanged?.((payload) => {
+      if (payload?.reason === 'pi-auth:updated') {
+        void reloadAll(true, true);
+      }
+    });
+    const offOAuth = window.piDesktop?.onPiOAuthEvent?.((evt) => {
+      if (evt.type === 'starting') {
+        setOauthPromptDraft('');
+        setOauthFlow({ provider: evt.provider, status: 'starting' });
+      } else if (evt.type === 'auth_url') {
+        setOauthFlow((prev) => ({
+          ...(prev && prev.provider === evt.provider ? prev : { provider: evt.provider }),
+          status: 'waiting',
+          authUrl: evt.url || prev?.authUrl,
+          instructions: evt.instructions || prev?.instructions,
+          error: undefined,
+        }));
+      } else if (evt.type === 'device_code') {
+        setOauthFlow((prev) => ({
+          ...(prev && prev.provider === evt.provider ? prev : { provider: evt.provider }),
+          status: 'waiting',
+          verificationUri: evt.verificationUri,
+          authUrl: evt.verificationUri || prev?.authUrl,
+          userCode: evt.userCode,
+          error: undefined,
+        }));
+      } else if (evt.type === 'info') {
+        setOauthFlow((prev) =>
+          prev && prev.provider === evt.provider
+            ? { ...prev, status: 'waiting', info: evt.message || prev.info }
+            : prev
+        );
+      } else if (evt.type === 'prompt' && evt.promptId) {
+        setOauthPromptDraft('');
+        setOauthFlow((prev) => ({
+          ...(prev && prev.provider === evt.provider ? prev : { provider: evt.provider }),
+          status: 'waiting',
+          prompt: {
+            promptId: evt.promptId!,
+            promptType: evt.promptType || 'text',
+            message: evt.message || '请输入授权码或回调链接',
+            placeholder: evt.placeholder,
+            options: evt.options,
+          },
+        }));
+      } else if (evt.type === 'prompt_cancelled') {
+        setOauthFlow((prev) =>
+          prev && prev.prompt?.promptId === evt.promptId ? { ...prev, prompt: undefined } : prev
+        );
+      } else if (evt.type === 'success') {
+        setOauthFlow(null);
+        setOauthPromptDraft('');
+        void reloadAll(true, false);
+        onNotify(`已完成 ${evt.providerName || evt.provider} 订阅授权登录`);
+      } else if (evt.type === 'cancelled') {
+        setOauthFlow(null);
+        setOauthPromptDraft('');
+      } else if (evt.type === 'error') {
+        setOauthFlow((prev) => ({
+          ...(prev && prev.provider === evt.provider ? prev : { provider: evt.provider }),
+          status: 'error',
+          prompt: undefined,
+          error: evt.message || 'OAuth 登录失败',
+        }));
+      }
+    });
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      offStoreChanged?.();
+      offOAuth?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -943,11 +1104,36 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
 
   const handleOAuthLogin = async (providerId: string) => {
     try {
-      await window.piDesktop?.startOAuthLogin(providerId);
-      onNotify(`已打开浏览器进行 ${providerId} 订阅授权登录，完成后将自动同步状态`);
+      setOauthPromptDraft('');
+      setOauthFlow({ provider: providerId, status: 'starting' });
+      const res = await window.piDesktop?.startOAuthLogin(providerId);
+      if (res?.authUrl) {
+        onNotify(`已在浏览器中打开 ${providerId} 授权页面，完成登录后将自动同步`);
+      } else {
+        onNotify(`正在连接 ${providerId} 授权服务…`);
+      }
     } catch (err: any) {
-      onNotify(`启动登录失败：${err?.message || String(err)}`);
+      const msg = err?.message || String(err);
+      setOauthFlow({ provider: providerId, status: 'error', error: msg });
+      onNotify(`启动登录失败：${msg}`);
     }
+  };
+
+  const handleSubmitOAuthPrompt = async (value?: string) => {
+    const prompt = oauthFlow?.prompt;
+    if (!prompt) return;
+    const allowEmpty = /blank for github\.com|留空/i.test(prompt.message);
+    const answer = (value ?? oauthPromptDraft).trim();
+    if (!answer && !allowEmpty) return;
+    await window.piDesktop?.respondPiOAuthPrompt(prompt.promptId, answer);
+    setOauthPromptDraft('');
+    setOauthFlow((prev) => (prev ? { ...prev, prompt: undefined } : prev));
+  };
+
+  const handleCancelOAuthLogin = async () => {
+    await window.piDesktop?.cancelPiOAuthLogin();
+    setOauthFlow(null);
+    setOauthPromptDraft('');
   };
 
   // --- MCP helpers ---
@@ -2048,10 +2234,171 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                 <div>
                   <div className="pi-config-panel-title">OAuth 订阅账号登录</div>
                   <div className="pi-config-panel-desc">
-                    直接使用你的 ChatGPT Plus/Pro、Claude Pro/Max、GitHub Copilot、Kimi 等订阅账号授权登录，完成授权返回窗口后自动同步状态。
+                    直接使用你的 ChatGPT Plus/Pro、Claude Pro/Max、GitHub Copilot、Kimi 等订阅账号在浏览器中完成授权，登录成功后自动写入凭据并同步状态。
                   </div>
                 </div>
               </div>
+
+              {oauthFlow && (
+                <div
+                  className="pi-form-card"
+                  style={{
+                    marginBottom: 14,
+                    borderColor: oauthFlow.status === 'error' ? '#fecaca' : '#bfdbfe',
+                    background: oauthFlow.status === 'error' ? '#fef2f2' : '#f8fbff',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600 }}>
+                      {oauthFlow.status === 'error' ? (
+                        <AlertCircle size={15} color="#dc2626" />
+                      ) : (
+                        <RefreshCw size={14} color="#2563eb" className="spin" />
+                      )}
+                      <span>
+                        {oauthFlow.status === 'error'
+                          ? `${oauthFlow.provider} 登录失败`
+                          : oauthFlow.status === 'starting'
+                            ? `正在准备 ${oauthFlow.provider} 浏览器授权…`
+                            : `正在等待 ${oauthFlow.provider} 浏览器授权完成…`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: '3px 9px', fontSize: 12 }}
+                      onClick={() => void handleCancelOAuthLogin()}
+                    >
+                      <X size={12} />
+                      <span>{oauthFlow.status === 'error' ? '关闭' : '取消'}</span>
+                    </button>
+                  </div>
+
+                  {oauthFlow.error && (
+                    <div style={{ marginTop: 8, fontSize: 12.2, color: '#b91c1c', wordBreak: 'break-word' }}>
+                      {localizeOAuthText(oauthFlow.error)}
+                    </div>
+                  )}
+
+                  {oauthFlow.userCode && (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        padding: '8px 12px',
+                        borderRadius: 8,
+                        background: '#ffffff',
+                        border: '1px solid #dbeafe',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 11.5, color: '#64748b' }}>请在打开的网页中输入设备验证码：</div>
+                        <code style={{ fontSize: 16, fontWeight: 700, letterSpacing: 1.5, color: '#1e3a8a' }}>
+                          {oauthFlow.userCode}
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => {
+                          void navigator.clipboard.writeText(oauthFlow.userCode!).catch(() => {});
+                          onNotify('已复制设备验证码');
+                        }}
+                      >
+                        <Copy size={12} />
+                        <span>复制验证码</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {oauthFlow.instructions && (
+                    <div style={{ marginTop: 8, fontSize: 12.2, color: '#475569', whiteSpace: 'pre-wrap' }}>
+                      {localizeOAuthText(oauthFlow.instructions)}
+                    </div>
+                  )}
+
+                  {oauthFlow.info && (
+                    <div style={{ marginTop: 6, fontSize: 12, color: '#64748b' }}>
+                      {localizeOAuthText(oauthFlow.info)}
+                    </div>
+                  )}
+
+                  {oauthFlow.authUrl && oauthFlow.status !== 'error' && (
+                    <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-blue"
+                        style={{ padding: '4px 11px', fontSize: 12 }}
+                        onClick={() => void window.piDesktop?.openExternalUrl(oauthFlow.authUrl!)}
+                      >
+                        <ExternalLink size={12} />
+                        <span>重新打开授权网页</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => {
+                          void navigator.clipboard.writeText(oauthFlow.authUrl!).catch(() => {});
+                          onNotify('已复制授权链接');
+                        }}
+                      >
+                        <Copy size={12} />
+                        <span>复制链接</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {oauthFlow.prompt && (
+                    <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid #e2e8f0' }}>
+                      <div style={{ fontSize: 12.2, fontWeight: 500, marginBottom: 6, color: '#1e293b' }}>
+                        {localizeOAuthText(oauthFlow.prompt.message)}
+                      </div>
+                      {oauthFlow.prompt.promptType === 'select' && oauthFlow.prompt.options ? (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                          {oauthFlow.prompt.options.map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              className="btn"
+                              style={{ padding: '5px 11px', fontSize: 12 }}
+                              onClick={() => void handleSubmitOAuthPrompt(opt.id)}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <input
+                            type={oauthFlow.prompt.promptType === 'secret' ? 'password' : 'text'}
+                            className="input-field"
+                            style={{ flex: 1 }}
+                            placeholder={localizeOAuthPlaceholder(oauthFlow.prompt.placeholder)}
+                            value={oauthPromptDraft}
+                            onChange={(e) => setOauthPromptDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void handleSubmitOAuthPrompt();
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={!oauthPromptDraft.trim() && !/blank for github\.com|留空/i.test(oauthFlow.prompt.message)}
+                            onClick={() => void handleSubmitOAuthPrompt()}
+                          >
+                            <span>提交</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="pi-oauth-grid">
                 {OAUTH_PROVIDERS.map((p) => {

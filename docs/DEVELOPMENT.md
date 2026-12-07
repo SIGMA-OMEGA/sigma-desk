@@ -3,7 +3,7 @@
 ## 全局重要事项（每次必读）
 
 - Sigma Desk 由 Electron 主进程和 React 渲染进程组成。主进程及 CLI 适配器位于 `electron/`，渲染界面位于 `src/`。渲染进程通过 `electron/preload.ts` 暴露的 `window.piDesktop` 访问主进程能力。
-- 开发时使用 `npm run dev`。`启动.bat` 优先加载已有的 `dist/` 和 `dist-electron/`。`npm run dist:win` 生成带图标和快捷方式的 Windows x64 安装包。安装版保留外部 CLI 可读的扩展文件，并从用户自己的配置目录读取账户和凭证。
+- 开发时使用 `npm run dev`。`启动.bat` 优先加载已有的 `dist/` 和 `dist-electron/`。`npm run dist:win` 生成带图标和快捷方式的 Windows x64 安装包。安装版保留外部 CLI 可读的扩展文件，并从用户自己的配置目录读取账户和凭证。应用启用单实例锁与系统托盘（`electron/main.ts`）：点击窗口关闭默认隐藏至系统托盘保持后台桥接与会话运行，单击/双击托盘图标或再次启动应用可恢复窗口，右键托盘菜单可彻底退出。
 - 应用内更新仅在 Windows x64 安装版启用，使用 `electron-builder.yml` 配置的公开 GitHub Releases。下载和重启安装分别由用户确认，退出应用时不会自动安装。保持应用 ID 和用户数据目录兼容，以支持覆盖升级。
 - 对话由 `src/App.tsx` 汇总 CLI 事件和历史会话记录。会话及应用设置保存在 Electron 用户数据目录，渲染层改动应兼容既有记录。Codex 与 Antigravity 写入本地 `.jsonl` 会话时均补齐 `usage.totalTokens` 与 `usage.cost`，且 `electron/pi-rpc.ts` 启动前会自动修复历史跨 CLI 会话中缺失 `usage` 的助手消息，避免切换回 Pi 时报 `reading 'totalTokens'`。
 - Pi CLI 会以 `--no-skills` 启动。由 Sigma Desk 管理并启用的 Skill 通过显式参数传入。
@@ -18,7 +18,7 @@
 - 用量统计性能与归并修复（`electron/usage-stats.ts`、`src/components/UsageAnalyticsView.tsx`）：引入按会话文件 `mtime/size` 缓存解析结果及前端即时缓存 + 额度查询解耦消除打开卡顿；修复 `resolveCanonicalMediaAttribution` 漏判 `未记录提供商` 并在汇总阶段自动合并同类未归属图片桶（彻底解决 `MiniMax-H3-Image` 等重复分裂问题）。
 - 「插件与技能」支持从左侧功能图标栏（`Blocks` 方块图标）进入独立工作区（左侧为 `ExtensionsSidebar` 自定义导航，包含插件、技能、规则与已安装插件列表），也可在「设置 → 应用 → 插件与技能」中原位管理，不会跳离设置界面。聊天侧栏顶部仅保留「新聊天」，不放置插件入口。
 - 插件市场、已安装插件、技能和规则（Rules）数据保存在 Electron 用户数据目录的 `pi-desk` 下。内置插件市场（`electron/plugin-catalog.ts`）按 Google Workspace、Build with Google、开发与云平台、设计与团队协作提供主流生态厂商插件，安装/启停时自动将关联 MCP 服务同步写入 `~/.pi/agent/mcp.json`（并在详情内配置凭证环境变量）。外部插件和 GitHub 技能下载后默认停用。规则（Rules）分为全局规则与项目规则，启用后自动注入 Pi 与各外部 CLI 上下文。
-- 远程 MCP、Pi 订阅与外部 CLI 登录均在后台运行并打开系统浏览器。远程 MCP 状态以 Pi 实际写入的 `mcp-auth.json` 为准，登录完成与重启后均从同一文件读取。Pi 数据目录支持 `PI_CODING_AGENT_DIR`，默认是 `~/.pi/agent`。
+- 远程 MCP 与外部 CLI 登录在后台运行并打开系统浏览器；Pi 订阅 OAuth 登录由 `electron/main.ts` 拉起 `electron/pi-oauth-worker.mjs` 直接加载本机 `@earendil-works/pi-coding-agent` 的 `ModelRuntime.login()`（免弹终端），收到授权地址或设备码后通过 `shell.openExternal` 直接跳转浏览器并在 `PiConfigManager.tsx` 呈现进度、设备码与回调码回填，登录写入 `auth.json` 后自动同步状态并重载活跃会话。远程 MCP 状态以 Pi 实际写入的 `mcp-auth.json` 为准，登录完成与重启后均从同一文件读取。Pi 数据目录支持 `PI_CODING_AGENT_DIR`，默认是 `~/.pi/agent`。
 - 自定义模型与提供商（`~/.pi/agent/models.json`）：当某个提供商显式配置了非空 `models` 列表时，`electron/pi-rpc.ts` 的 `filterModelsByModelsJson` 会严格按该列表过滤对话下拉框中的模型，避免与 Pi 内置同名提供商目录混杂；`PiConfigManager.tsx` 为每个模型提供「测试」按钮（`pi-config:test-model`），直接验证接口连通性并提示生图等非对话专用接口模型。
 - 用量费用保留原始币种，切换显示币种时统一折算。官网单价使用设置中的默认 CLI 与其默认模型。Token 与按图计费的媒体用量分开统计。
 - 生图和生视频在「设置 → 模型」中按提供商配置，支持复用地址和 Key、自动识别接口及从提示词推断画幅。`@image` / `@video` 直接调用配置的模型。Pi 中要求先问答的任务先进入对话，收齐答案后可通过 `sigma_generate_image` 使用 Desk 生图配置。只有明确支持媒体输出的能力声明或已知生图型号可跳过普通直出路由。外部 CLI 使用各自的工具。
@@ -32,7 +32,7 @@
    - 左侧功能图标栏与相邻栏之间用一条浅色竖线分隔（`src/index.css` 的 `.icon-rail::after`），不占用布局宽度。
    - `src/components/IconRail.tsx` 的左下角齿轮直接打开「设置 → 账户」。
    - 项目侧栏（`src/components/Sidebar.tsx`）通过「项目」标题右侧的 `+` 打开项目创建/添加窗口，或直接拖入本地文件夹；侧栏底部不重复放置「添加本地项目」按钮。
-   - 干净对话流：浅蓝用户气泡、无冗余外框的助手排版；「思考中 / 用时」和「N/M 步骤」分别控制运行日志与任务步骤，有文件变更的回复下方提供审阅卡。
+   - 干净对话流：浅蓝用户气泡、无冗余外框的助手排版；用户消息下方提供「复制消息」与 Antigravity 风格的「撤回到此处」（`MessageItem.tsx` / `App.tsx` / `electron/main.ts` / `electron/workspace-changes.ts`）：点击后弹出轻量确认窗，展示该节点之后可回滚的本地文件改动（基于每轮 `beginTurn` 保存的 `beforeFiles` 快照，支持还原修改/删除并移除新增文件），确认后跨引擎（Pi `fork` / 外部 CLI 截断 `.jsonl` 并重置外部会话 ID）撤回对话、按勾选项还原本地文件，并将原消息文字与图片附件回填到底部输入框自动聚焦；「思考中 / 用时」和「N/M 步骤」分别控制运行日志与任务步骤，有文件变更的回复下方提供审阅卡。
    - 底部 Codex 悬浮输入卡片：附件/粘贴截图、权限模式切换（帮我批准 / 自动信任 / 只读审查）、实时上下文 Token 占用环（点击一键 `/compact`）、模型与思考强度选择器、运行中随时引导（`Steer`）或排队追问（`Follow-up`）。
 
 2. **插件库与自定义技能**
@@ -74,10 +74,15 @@ npm run dist:win
 - `src/components/SidebarThreadTitle.tsx` 仅在标题实际溢出且悬停或键盘聚焦约 400ms 后，显示包含完整标题、最近更新时间和项目名的预览卡；标题在原行内横向往返滚动，不移动 CLI 标签或归档按钮。短标题不会弹出预览。
 - 预览卡通过 Portal 放到侧栏外，避免被项目列表裁切；退出预览区域、滚动列表或按 Esc 可收起。开启系统「减少动画」时保留预览，不滚动标题。排查时可拖窄侧栏，分别检查长短标题、列表底部的浮层位置和右键菜单。
 
-## 新聊天首条消息
+## 新聊天设置与首条消息
 
-- `src/App.tsx` 用创建接口返回的会话数据更新侧栏，并在同一次渲染切入已含首条消息的时间线，不等待全量刷新。新文本会话只初始化一次 CLI，跳过历史消息读取，避免空会话的项目推荐页在连接期间闪现。已有会话回读不变。
-- 排查时可从一个有历史消息的会话进入「新聊天」，发一条消息并延迟 CLI 连接：连接未完成时就应看到新消息，且中途不应出现旧消息或「快速理解项目结构」等推荐卡。
+- 输入框中显式选择的 CLI、模型和推理等级，由 `src/App.tsx` 保存在本地 `pi_desk_recent_chat_preferences_v1`，重启可恢复；模型按 CLI、提供商和模型 ID 匹配，推理等级按 CLI 记忆。打开历史会话不会覆盖最近选择。首次使用或上次 CLI 已停用时回退到应用默认 CLI。
+- `src/chat-preferences.ts` 根据缓存预览新聊天的模型与推理等级。创建新聊天后，CLI 连接期间先验证模型是否仍可用，再应用模型及其支持的推理等级，完成后才发出首条文本消息；不对历史会话、审查任务或自动化强行套用这组偏好。模型已移除或推理等级不再受支持时使用 CLI 当前可用设置。排查时依次验证「在输入框选模型和推理等级 → 新聊天 → 发送首条消息」，再重启验证；同时切回历史会话确认原设置不被改写。
+
+- `src/App.tsx` 用创建接口返回的会话数据更新侧栏，并在同一次渲染切入已含首条消息的时间线，不等待全量刷新。`src/chat-startup.ts` 只等 CLI 就绪及需要继承的模型和推理等级，随后提交首条消息；命令列表、会话标题等在后台同步，跳过新会话的历史回读和初始统计，首轮结束后正常刷新统计。发送前点停止不会再发出首条消息。已有会话回读不变。
+- `src/components/ChatView.tsx` 在没有流式助手消息时显示启动、准备或等待回复的提示，新旧会话都适用。排查时可延迟 CLI 连接、命令列表或首个流式事件：用户消息和等待提示应及时显示；命令列表未返回也能提交请求，收到助手消息后让位给实际运行日志，不出现旧消息或项目推荐卡。工作区变更仍需在发出请求之前保留基线，避免漏记本轮早期文件改动。
+
+- Pi 的完整历史由 `electron/session-transcript.ts` 从当前活动分支读取。`src/pi-message-map.ts` 保留已完成的回答，并把上下文压缩显示为简短状态。排查历史缺失时运行 `node --test scripts/session-transcript.test.mjs scripts/pi-message-map.test.mjs scripts/chat-compaction.test.mjs`。
 
 ## 聊天速度统计
 
@@ -93,14 +98,15 @@ npm run dist:win
 
 ## 浏览器代理连接
 
-- 构建后，Chrome / Edge 扩展位于 `dist-electron/browser-extension/`。「设置 → 应用 → 浏览器」选择对应浏览器并打开目录。在 `chrome://extensions` 或 `edge://extensions` 开启开发人员模式并加载目录，然后在扩展图标中填入 Desk 的一次性连接码。配对凭证随浏览器配置保存，Desk 可解除配对。桥接只监听 `127.0.0.1:18764`，端口冲突会在设置中显示。外部网页主框架使用扩展的 DOM 接口，仅截图和经确认的脚本使用扩展的 debugger 接口。
-- 聊天输入框旁的地球按钮可绑定具体标签页，新聊天填写首条消息前也能选定。内置模式先在右侧打开网页，由 `RightPanel.tsx` 登记 Electron `<webview>`；`electron/browser-control.ts` 用隔离世界运行快照和控件操作。关闭内置面板会销毁其网页，重新打开后需重新绑定。
-- `sigma_browser` 由 Pi 核心扩展直接注册。Codex 和支持 MCP 的 ACP 客户端通过应用自带的 `browser-tool-mcp.cjs` 接入同一服务。第三方插件不随浏览器目标改写。普通点击、输入使用快照引用，页面变化后要重新取快照。支持主框架及开放式 Shadow DOM，脚本始终单独确认，只读会话可查看和截图。访问规则作用于代理的目标与操作请求，网页自身的跳转或子资源仍由浏览器负责。
+- 构建后，Chrome / Edge 扩展位于 `dist-electron/browser-extension/`（含 `icons/` 下的 16/32/48/128 PNG 图标）。「设置 → 应用 → 浏览器」选择对应浏览器并打开目录。在 `chrome://extensions` 或 `edge://extensions` 开启开发人员模式并加载目录，然后在扩展图标中填入 Desk 的一次性连接码。配对凭证随浏览器配置保存，Desk 解除配对后会通过签名校验 `401` 通知扩展自动清除凭证（扩展长轮询断连会快速退避重连，并以 30 秒 alarm 作为唤醒兜底）。桥接只监听 `127.0.0.1:18764`，端口冲突会在设置中显示。外部网页主框架及同源 iframe 使用扩展的隔离世界接口；当前活跃标签优先用 `captureVisibleTab` 截图（免挂调试器），后台标签截图和经确认的脚本使用扩展的 debugger 接口；`navigate` 会等待页面加载完成并在 `/result` 中同步回传最新标签列表。
+- 聊天输入框旁的地球按钮可绑定具体标签页（活跃标签置顶并带「当前」标记，超过 5 个时支持搜索），通过 `browser:state-changed` 实时同步状态，新聊天填写首条消息前也能选定。内置模式先在右侧打开网页，由 `RightPanel.tsx` 登记 Electron `<webview>`，触发聚焦时自动展开右侧面板；`electron/browser-control.ts` 按当前 URL 缓存 CDP 隔离世界 `executionContextId` 并运行快照、滚动、等待与控件操作。关闭内置面板会销毁其网页，重新打开后需重新绑定。
+- `sigma_browser` 由 Pi 核心扩展直接注册，支持 `list / select / navigate / snapshot / click / type(submit) / press / scroll / wait / evaluate / screenshot`。Codex 和支持 MCP 的 ACP 客户端通过应用自带的 `browser-tool-mcp.cjs` 接入同一服务。第三方插件不随浏览器目标改写。普通点击、输入使用快照引用（含元素值、`checked`、`disabled`、`<select>` 选项及页面滚动位置），页面变化后要重新取快照。支持主框架、开放式 Shadow DOM 及同源 iframe；脚本始终单独确认，只读会话支持查看、滚动、等待和截图；确认请求通过聊天内非阻塞 `ExtensionUIDialog` 卡片呈现并支持随请求中止自动收起。URL 规则支持 `localhost:*`、`host:port`、纯域名与完整路径前缀，访问策略分「每次审查 / 默认 / 自动执行 / 仅手动浏览」四档。可运行 `node --test scripts/browser-control.test.mjs` 回归测试伴生认证、规则匹配与策略执行。
 
 ## 聊天运行日志与变更审阅
 
-- `src/components/MessageItem.tsx`：运行中默认展开日志外层，显示过程说明和独立折叠的操作摘要；点摘要查看单项工具，再点该项查看参数、输出。长思考默认仅预览一行，可单独展开；「思考中 / 用时」控制日志外层，回复结束后自动收起。「N/M 步骤」独立控制任务步骤卡的展开/收起；运行中且日志展开时，步骤卡跟随显示在实时运行日志下方（随进度向下移动，不被顶出视口），折叠日志或运行结束后步骤卡回到顶部位于日志与正文之上。
 - 步骤动画跟随该条助手消息的 `isStreaming`。中止、结束或重新打开历史会话后，仍标记为 `in_progress` 的步骤显示静态暂停图标和「未完成」。原始步骤状态与已完成计数继续保留。
+
+- `src/components/MessageItem.tsx`：运行中默认展开日志外层，显示过程说明和独立折叠的操作摘要；点摘要查看单项工具，再点该项查看参数、输出。长思考默认仅预览一行，可单独展开；「思考中 / 用时」控制日志外层，回复结束后自动收起。「N/M 步骤」独立控制任务步骤卡的展开/收起；运行中且日志展开时，步骤卡跟随显示在实时运行日志下方（随进度向下移动，不被顶出视口），折叠日志或运行结束后步骤卡回到顶部位于日志与正文之上。
 - 命令行标红表示该次工具调用未成功，不等于整轮运行失败。点开该项看输出；例如 `rg` 没有匹配时返回 1，若它是同一批命令的最后一条，工具可能将整次调用标红，即使前一条搜索已正常完成。
 - `src/run-log.ts` 仅将时间线上连续的工具合为一组，用原有文字作为分隔，不生成额外说明。`src/App.tsx` 区分思考与工具前的过程说明，回读时保留历史记录已有的块顺序；旧记录若已合并各段文字，不推测原来的穿插顺序。可运行 `node --test scripts/run-log.test.mjs` 验证分组和旧记录回退。
 - `src/components/ThoughtText.tsx` 对过程文字使用 Markdown 行内分词，只渲染加粗，不执行 HTML。日志中多余空行由 `compactRunText` 收紧，字重、行高和条目间距由 `src/index.css` 的 `.steps-*` 样式设置，不修改正文 Markdown 或工具输出。
@@ -118,7 +124,7 @@ npm run dist:win
 
 - 技能列表的「适用范围 / 分类」下拉框在 `src/components/SkillsView.tsx` 中独立成组，由 `src/components/extensions.css` 统一控制为左对齐、组内间距 8px；宽度不足时整组优先换行，不用 `space-between` 撑开控件。
 - `src/components/ExtensionsSidebar.tsx` 提供独立工作区左侧的「自定义（插件 / 技能 / 规则 / 已安装插件）」导航栏；`src/components/PluginBrandIcons.tsx` 提供各主流生态插件的离线官方品牌 SVG 图标；`src/components/PluginsView.tsx` 管理厂商生态插件市场（一键安装、MCP 同步与凭证配置）、已安装插件开关/详情与本地或 GitHub 安装；`SkillsView.tsx` 管理自定义技能（顶部统一控制卡整合「启用状态 / 触发方式 / 适用代理 / 按项目覆盖」，标识与多行适用场景分离排版）、GitHub 下载、本机扫描导入与插件附带技能；`RulesView.tsx` 管理 Antigravity 风格的全局与项目规则；对话框 `Composer.tsx` 输入 `@` 可弹出 Rules 与已安装插件联想菜单，并通过 `electron/skills-manager.ts` 的 `expandMentionedRules` 在发送时展开 `@rule:` 正文；`UsageAnalyticsView.tsx` 与 `electron/usage-stats.ts` 展示 CLI 剩余额度窗口（Codex 实时 `account/rateLimits/read` 及本地会话快照回退）。
-- `electron/plugin-catalog.ts` 提供主流厂商生态插件清单（Google Workspace、Chrome DevTools、Gemini API、Firebase、GitHub、Playwright、Context7、Cloudflare、PostgreSQL、Figma、Notion、Linear、Canva、Atlassian、Slack 等）。`electron/plugins-manager.ts` 校验包清单、在 `pi-desk/plugins` 保存副本，并在安装/启停/配置凭证/卸载时同步管理 `~/.pi/agent/mcp.json` 中的对应 MCP 条目。规则保存在 `store.json` 的 `rules` 字段中，由 `electron/pi-rpc.ts` 与 `electron/skills-manager.ts` 自动注入所有 CLI。
+- `electron/plugin-catalog.ts` 提供主流厂商生态插件清单（Google Workspace、Chrome DevTools、Gemini API、Firebase、GitHub、Playwright、Context7、Cloudflare、PostgreSQL、Figma、Notion、Linear、Canva、Atlassian、Slack 等），并为需鉴权的插件提供面向普通用户的 `authGuide` 浏览器登录引导：`PluginsView.tsx` 顶部优先展示「账号连接与浏览器登录」卡片（远程 OAuth MCP 插件一键调用 `pi mcp login` 跳转浏览器；GitHub 通过 `plugins:browser-login` 优先自动复用本机 `gh` 登录态或拉起 `gh auth login --web` 网页设备码授权，未安装 `gh` 时直达已预设权限的 GitHub 令牌页；Gmail 支持自动复用或通过文件选择器导入 Google OAuth JSON 到 `~/.gmail-mcp/gcp-oauth.keys.json` 后直接唤起 `@gongrzhe/server-gmail-autoauth-mcp auth` 浏览器授权；Firebase / Google Cloud 支持一键拉起 CLI 浏览器登录；API Key 类提供一键直达官方获取页并将原始环境变量框折叠到高级区域）。`electron/plugins-manager.ts` 校验包清单、在 `pi-desk/plugins` 保存副本，并在安装/启停/配置凭证/卸载时同步管理 `~/.pi/agent/mcp.json` 中的对应 MCP 条目。规则保存在 `store.json` 的 `rules` 字段中，由 `electron/pi-rpc.ts` 与 `electron/skills-manager.ts` 自动注入所有 CLI。
 - 插件详情的「连接凭证与环境变量」在 `src/components/PluginsView.tsx` 就地显示保存中、已保存、未保存更改和重试反馈。重新打开详情时根据已落盘的 `envValues` 恢复绿色「已保存」，并通过 `plugins:env-mcp-status` 只读核对当前 `mcp.json` 是否匹配；无需重存旧凭证，配置不匹配时可重试同步。`plugins:save-env` 分开返回凭证落盘及 `mcp.json` 同步结果；同步成功不代表已连接或凭证有效。同步失败时保留已保存的凭证，修复 `mcp.json` 格式或写入权限后可重试；不会覆盖格式错误的配置文件。可运行 `node --test scripts/plugin-env.test.mjs` 验证保存、同步及失败后重试。
 - 授权完成后重启却提示重新登录时，检查 `electron/plugins-manager.ts` 读取的 OAuth 键是否与 Pi 一致。当前 Pi 使用 `mcp__<server>|<URL>`，旧版可能仅使用 URL。主进程只在找到保存的凭证时发送授权成功状态。插件详情图标和文本样式在 `src/components/extensions.css`，详情摘要的文本样式仅匹配描述区域。
 - `electron/github-packages.ts` 从公开 GitHub 仓库读取所选目录，以一次解析出的提交为准，保留目录内的脚本、模板和参考资料。支持仓库根地址、`tree` 目录链接及技能的 `blob` 或 Raw `SKILL.md` 链接。遇到目录过大或含子模块、链接时，需要选择可独立下载的具体目录。每个包最多 300 个文件、24 MB。GitHub 请求可能受网络、访问权限或频率限制。

@@ -321,7 +321,7 @@ export default function sigmaDeskCoreExtension(pi) {
     const addition = [
       '',
       marker,
-      '1. Live Task Steps (`update_steps`): For any multi-step task (3+ distinct phases), call `update_steps` at the start with 3–8 concise, goal-oriented step titles in the user\'s language (never raw shell commands or step numbers). Mark the active phase `in_progress`, update completed phases to `done` as you move on, and mark every step `done` before your final reply. Skip `update_steps` for simple 1–2 step answers.',
+      '1. Live Task Steps & Progress Narration (`update_steps`): For any multi-step task (3+ distinct phases), call `update_steps` at the start with 3–8 concise, goal-oriented step titles in the user\'s language (never raw shell commands or step numbers), marking the active phase `in_progress` and completed ones `done`. IMPORTANT: Do not stay silent until the very end — before your first tool batch and each time you mark a step `done` or switch phases, write 1–2 concise sentences in the user\'s language alongside the tool call summarizing what you found/did and what comes next. Skip `update_steps` for simple 1–2 step answers.',
       '2. Skills & rules: Use `sigma_discover_skills` for discovery. A request to find or inspect skills is read-only; report candidates and availability. For an explicit request use `sigma_set_skill_scope`, `sigma_import_skill` or `sigma_save_skill` for the specified action. If a change is genuinely needed to continue the task and the user has not requested it, explain the proposed change and use the relevant tool, which asks via a confirmation card. If dismissed or declined, do not retry that action. These rules also apply when an installed skill suggests making changes automatically.',
       '3. User questions: For a meaningful decision or missing information, use `sigma_ask_user`. Ask one short question per card and use concise option labels, with examples in their optional descriptions. Send independent questions together in `questions`, and ask dependent questions later. Use the user’s language. A skipped answer is unanswered; use context or an available default, and ask again only if it is essential.',
       canGenerateImages
@@ -409,7 +409,7 @@ export default function sigmaDeskCoreExtension(pi) {
     name: 'update_steps',
     label: '更新任务步骤',
     description:
-      'Show and update a live goal-oriented task checklist (3–8 concise steps) for the user during multi-step work. Always send the full ordered step list; mark active step(s) in_progress and completed ones done.',
+      'Show and update a live goal-oriented task checklist (3–8 concise steps) for the user during multi-step work. Always send the full ordered step list; mark active step(s) in_progress and completed ones done. Each time you call update_steps to start a phase or mark a step done, include 1–2 concise sentences in the user\'s language alongside this call explaining what you did and what comes next.',
     parameters: UpdateStepsSchema,
     async execute(_toolCallId, params) {
       const steps = Array.isArray(params?.steps) ? params.steps : [];

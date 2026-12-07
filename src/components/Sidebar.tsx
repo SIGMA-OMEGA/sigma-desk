@@ -5,7 +5,9 @@ import {
   Search,
   SquarePen,
   Folder,
+  FolderOpen,
   FolderPlus,
+  MoreVertical,
   Pin,
   PinOff,
   Plus,
@@ -19,9 +21,43 @@ import {
   GitBranch,
   ArrowUpRight,
   Archive,
+  MessageCircle,
 } from 'lucide-react';
-import type { ActiveNavSection, ProjectItem, ThreadItem } from '../types/pi';
+import {
+  STANDALONE_CONVERSATIONS_PROJECT_ID,
+  type ActiveNavSection,
+  type ProjectItem,
+  type ThreadItem,
+} from '../types/pi';
 import { SidebarThreadTitle } from './SidebarThreadTitle';
+import { CodexTooltip } from './CodexTooltip';
+import { LiveDotsIcon } from './LiveDotsIcon';
+
+const STANDALONE_CONVERSATIONS_PROJECT: ProjectItem = {
+  id: STANDALONE_CONVERSATIONS_PROJECT_ID,
+  name: '对话',
+  path: '',
+  pinned: false,
+  gitEnabled: false,
+  createdAt: 0,
+  updatedAt: 0,
+  skillOverrides: {},
+};
+
+function formatCompactRelativeTime(timestamp: number, now: number): string {
+  if (!timestamp) return '';
+  const sec = Math.max(0, Math.floor((now - timestamp) / 1000));
+  if (sec < 60) return '刚刚';
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h`;
+  const day = Math.floor(hr / 24);
+  if (day < 30) return `${day}d`;
+  const mo = Math.floor(day / 30);
+  if (mo < 12) return `${mo}mo`;
+  return `${Math.floor(day / 365)}y`;
+}
 
 interface SidebarProps {
   open: boolean;
@@ -36,6 +72,8 @@ interface SidebarProps {
   streamingThreadIds: Set<string>;
   enabledPluginCount: number;
   renameRequest?: { threadId: string; nonce: number } | null;
+  searchRequested: boolean;
+  onSearchRequestHandled: () => void;
   onSelectThread: (threadId: string) => void;
   onNewChat: () => void;
   onCreateThread: (projectId?: string) => void;
@@ -50,6 +88,7 @@ interface SidebarProps {
   onTogglePinThread: (threadId: string, pinned: boolean) => void;
   onRenameThread: (threadId: string, title: string) => void;
   onForkThread: (threadId: string) => void;
+  onArchiveThread: (threadId: string) => void;
   onRemoveThread: (threadId: string) => void;
   onOpenSkills: () => void;
   onOpenSettings: () => void;
@@ -121,6 +160,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   streamingThreadIds,
   enabledPluginCount,
   renameRequest = null,
+  searchRequested,
+  onSearchRequestHandled,
   onSelectThread,
   onNewChat,
   onCreateThread,
@@ -135,14 +176,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onTogglePinThread,
   onRenameThread,
   onForkThread,
+  onArchiveThread,
   onRemoveThread,
   onOpenSkills,
   onNotify,
 }) => {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open || !searchRequested) return;
+    if (!searchOpen) {
+      setSearchOpen(true);
+      return;
+    }
+    searchInputRef.current?.focus();
+    onSearchRequestHandled();
+  }, [open, searchRequested, searchOpen, onSearchRequestHandled]);
+
   const [onlyActiveFilter, setOnlyActiveFilter] = useState(false);
+  const [pinnedSectionCollapsed, setPinnedSectionCollapsed] = useState(false);
+  const [conversationsCollapsed, setConversationsCollapsed] = useState(false);
+  const [conversationsExpanded, setConversationsExpanded] = useState(false);
   const [projectsSectionCollapsed, setProjectsSectionCollapsed] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [projectSort, setProjectSort] = useState<'recent' | 'name'>('recent');
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [isDraggingFolder, setIsDraggingFolder] = useState(false);
@@ -182,11 +240,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, []);
 
   useEffect(() => {
+    const timer = window.setInterval(() => setNowTick(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
     if (!renameRequest) return;
     const target = threads.find((t) => t.id === renameRequest.threadId);
     if (!target) return;
-    setCollapsedProjects((prev) => ({ ...prev, [target.projectId]: false }));
-    setExpandedLimits((prev) => ({ ...prev, [target.projectId]: true }));
+    if (target.pinned) {
+      setPinnedSectionCollapsed(false);
+    } else if (target.projectId === STANDALONE_CONVERSATIONS_PROJECT_ID) {
+      setConversationsCollapsed(false);
+      setConversationsExpanded(true);
+    } else {
+      setCollapsedProjects((prev) => ({ ...prev, [target.projectId]: false }));
+      setExpandedLimits((prev) => ({ ...prev, [target.projectId]: true }));
+    }
     setRenamingThreadId(target.id);
     setRenameDraft(target.title);
   }, [renameRequest, threads]);
@@ -232,28 +302,48 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
-  const filteredThreadsByProject = useMemo(() => {
+  const projectById = useMemo(() => {
+    const map = new Map<string, ProjectItem>();
+    map.set(STANDALONE_CONVERSATIONS_PROJECT_ID, STANDALONE_CONVERSATIONS_PROJECT);
+    for (const p of projects) map.set(p.id, p);
+    return map;
+  }, [projects]);
+
+  const { pinnedThreadEntries, standaloneThreads, filteredThreadsByProject } = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const map = new Map<string, ThreadItem[]>();
+    const pinnedEntries: Array<{ thread: ThreadItem; project: ProjectItem }> = [];
+    const standalone: ThreadItem[] = [];
     for (const p of projects) map.set(p.id, []);
     for (const t of threads) {
+      if (t.archived) continue;
       if (onlyActiveFilter && !streamingThreadIds.has(t.id) && t.id !== activeThreadId) continue;
-      if (q && !t.title.toLowerCase().includes(q)) {
-        const proj = projects.find((p) => p.id === t.projectId);
-        if (!proj || !proj.name.toLowerCase().includes(q)) continue;
+      const proj = projectById.get(t.projectId);
+      if (!proj) continue;
+      if (q && !t.title.toLowerCase().includes(q) && !proj.name.toLowerCase().includes(q)) {
+        continue;
       }
-      const list = map.get(t.projectId);
-      if (list) list.push(t);
+      if (t.pinned) {
+        pinnedEntries.push({ thread: t, project: proj });
+      } else if (t.projectId === STANDALONE_CONVERSATIONS_PROJECT_ID) {
+        standalone.push(t);
+      } else {
+        map.get(t.projectId)?.push(t);
+      }
     }
+    pinnedEntries.sort(
+      (a, b) => (b.thread.pinnedAt ?? b.thread.updatedAt) - (a.thread.pinnedAt ?? a.thread.updatedAt),
+    );
+    standalone.sort((a, b) => b.updatedAt - a.updatedAt);
     for (const [, list] of map) {
-      list.sort((a, b) => {
-        const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-        if (pinDiff !== 0) return pinDiff;
-        return b.updatedAt - a.updatedAt;
-      });
+      list.sort((a, b) => b.updatedAt - a.updatedAt);
     }
-    return map;
-  }, [projects, threads, searchQuery, onlyActiveFilter, streamingThreadIds, activeThreadId]);
+    return {
+      pinnedThreadEntries: pinnedEntries,
+      standaloneThreads: standalone,
+      filteredThreadsByProject: map,
+    };
+  }, [projects, projectById, threads, searchQuery, onlyActiveFilter, streamingThreadIds, activeThreadId]);
 
   const sortedProjects = useMemo(() => {
     const copy = [...projects];
@@ -324,6 +414,123 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setCollapsedProjects((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const renderThreadRow = (
+    t: ThreadItem,
+    project: ProjectItem,
+    options: { inPinnedSection?: boolean; containerCollapsed?: boolean } = {},
+  ) => {
+    const { inPinnedSection = false, containerCollapsed = false } = options;
+    const isActive = activeSection === 'chat' && !isDraftNewChat && activeThreadId === t.id;
+    const isRunning = streamingThreadIds.has(t.id);
+    const isRenaming = renamingThreadId === t.id;
+    const isContextTarget = contextMenu?.kind === 'thread' && contextMenu.thread.id === t.id;
+    return (
+      <div
+        key={t.id}
+        className={`thread-row ${inPinnedSection ? 'pinned-section-row' : ''} ${
+          isActive ? 'active' : ''
+        } ${isRunning ? 'is-running' : ''} ${isContextTarget ? 'context-open' : ''}`}
+        onClick={() => {
+          if (!isRenaming) onSelectThread(t.id);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpenInSubmenuOpen(false);
+          setContextMenu({
+            kind: 'thread',
+            thread: t,
+            project,
+            x: e.clientX,
+            y: e.clientY,
+          });
+        }}
+      >
+        {inPinnedSection ? (
+          <MessageCircle size={14} strokeWidth={1.75} className="pinned-thread-bubble-icon" />
+        ) : null}
+        {isRenaming ? (
+          <input
+            ref={renameInputRef}
+            className="thread-rename-input"
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onClick={(e) => e.stopPropagation()}
+            onBlur={() => commitRenameThread(t)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitRenameThread(t);
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setRenamingThreadId(null);
+              }
+            }}
+          />
+        ) : (
+          <>
+            <SidebarThreadTitle
+              thread={t}
+              projectName={project.name}
+              isStandalone={project.id === STANDALONE_CONVERSATIONS_PROJECT_ID}
+              disabled={!open || containerCollapsed || isResizing || Boolean(contextMenu)}
+            />
+            {t.engine && t.engine !== 'pi' && (
+              <span className={`thread-engine-tag engine-${t.engine}`}>
+                {t.engine === 'agy'
+                  ? 'AGY'
+                  : t.engine === 'codex'
+                    ? 'Codex'
+                    : t.engine.slice(0, 8)}
+              </span>
+            )}
+            {isRunning ? (
+              <span className="thread-row-running" aria-label="运行中" title="运行中">
+                <LiveDotsIcon size={14} />
+              </span>
+            ) : (
+              <span className="thread-row-time" aria-hidden="true">
+                {formatCompactRelativeTime(t.updatedAt, nowTick)}
+              </span>
+            )}
+            <div className="thread-row-actions">
+              <CodexTooltip label={t.pinned ? '取消置顶' : '置顶聊天'} placement="top">
+                <button
+                  type="button"
+                  className={`thread-row-action-btn thread-pin-btn ${t.pinned ? 'is-pinned' : ''}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onTogglePinThread(t.id, !t.pinned);
+                  }}
+                >
+                  <Pin
+                    size={13}
+                    strokeWidth={1.8}
+                    fill={t.pinned ? 'currentColor' : 'none'}
+                    className="thread-pin-icon"
+                  />
+                </button>
+              </CodexTooltip>
+              <CodexTooltip label="归档聊天" placement="top">
+                <button
+                  type="button"
+                  className="thread-row-action-btn thread-archive-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onArchiveThread(t.id);
+                  }}
+                >
+                  <Archive size={13} strokeWidth={1.75} />
+                </button>
+              </CodexTooltip>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
   const renderProjectGroup = (project: ProjectItem) => {
     const projThreads = filteredThreadsByProject.get(project.id) ?? [];
     const isCollapsed = Boolean(collapsedProjects[project.id]);
@@ -333,10 +540,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const visibleThreads = showAll ? projThreads : projThreads.slice(0, 5);
     const hiddenCount = projThreads.length - visibleThreads.length;
 
+    const isProjectMenuOpen =
+      contextMenu?.kind === 'project' && contextMenu.project.id === project.id;
+
     return (
       <div className="project-group" key={project.id}>
         <div
-          className={`project-row ${isSelectedProject ? 'active' : ''}`}
+          className={`project-row ${isSelectedProject ? 'active' : ''} ${
+            isProjectMenuOpen ? 'menu-open' : ''
+          }`}
           onClick={() => {
             if (projThreads.length === 0) {
               setCollapsedProjects((prev) => ({ ...prev, [project.id]: false }));
@@ -359,150 +571,93 @@ export const Sidebar: React.FC<SidebarProps> = ({
           title={project.path}
         >
           <div className="project-row-left">
-            {isCollapsed && projThreads.length > 0 ? (
-              <ChevronRight size={13} className="text-muted" style={{ flexShrink: 0, color: '#8b92a1' }} />
+            {!isCollapsed && projThreads.length > 0 ? (
+              <FolderOpen
+                size={14}
+                strokeWidth={1.75}
+                className="project-folder-icon is-open"
+              />
             ) : (
-              <Folder size={14} strokeWidth={1.8} style={{ flexShrink: 0, color: '#5c6370' }} />
+              <Folder
+                size={14}
+                strokeWidth={1.75}
+                className="project-folder-icon"
+              />
             )}
             <span className="project-name">{project.name}</span>
           </div>
 
           <div className="project-row-actions" onClick={(e) => e.stopPropagation()}>
-            <button
-              className="icon-btn-sm"
-              style={{ width: 22, height: 22 }}
-              onClick={() => onCreateThread(project.id)}
-              title="在此项目中新建对话"
-            >
-              <Plus size={13} />
-            </button>
-            <button
-              className="icon-btn-sm"
-              style={{ width: 22, height: 22 }}
-              onClick={() => onTogglePinProject(project.id, !project.pinned)}
-              title={project.pinned ? '取消置顶' : '置顶项目'}
-            >
-              {project.pinned ? <PinOff size={12} /> : <Pin size={12} />}
-            </button>
-            <button
-              className="icon-btn-sm"
-              style={{ width: 22, height: 22 }}
-              onClick={() => onRemoveProject(project.id)}
-              title="从列表中移除项目"
-            >
-              <Trash2 size={12} />
-            </button>
+            <CodexTooltip label="更多操作" placement="bottom" disabled={isProjectMenuOpen}>
+              <button
+                type="button"
+                className={`icon-btn-sm project-action-btn ${isProjectMenuOpen ? 'active' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isProjectMenuOpen) {
+                    setContextMenu(null);
+                    return;
+                  }
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setOpenInSubmenuOpen(false);
+                  setContextMenu({
+                    kind: 'project',
+                    project,
+                    x: rect.left,
+                    y: rect.bottom + 4,
+                  });
+                }}
+              >
+                <MoreVertical size={13} strokeWidth={1.9} />
+              </button>
+            </CodexTooltip>
+            <CodexTooltip label="新建对话" placement="bottom">
+              <button
+                type="button"
+                className="icon-btn-sm project-action-btn"
+                onClick={() => onCreateThread(project.id)}
+              >
+                <Plus size={14} strokeWidth={1.9} />
+              </button>
+            </CodexTooltip>
           </div>
         </div>
 
-        {!isCollapsed && projThreads.length === 0 && isSelectedProject && (
-          <div className="sidebar-empty-thread-hint">暂无聊天</div>
-        )}
-
-        {!isCollapsed && projThreads.length > 0 && (
-          <div className="thread-list">
-            {visibleThreads.map((t) => {
-              const isActive = activeSection === 'chat' && !isDraftNewChat && activeThreadId === t.id;
-              const isRunning = streamingThreadIds.has(t.id);
-              const isRenaming = renamingThreadId === t.id;
-              const isContextTarget =
-                contextMenu?.kind === 'thread' && contextMenu.thread.id === t.id;
-              return (
-                <div
-                  key={t.id}
-                  className={`thread-row ${isActive ? 'active' : ''} ${isContextTarget ? 'context-open' : ''}`}
-                  onClick={() => {
-                    if (!isRenaming) onSelectThread(t.id);
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setOpenInSubmenuOpen(false);
-                    setContextMenu({
-                      kind: 'thread',
-                      thread: t,
-                      project,
-                      x: e.clientX,
-                      y: e.clientY,
-                    });
-                  }}
-                >
-                  {isRunning && <span className="thread-status-dot" />}
-                  {t.pinned && !isRenaming && (
-                    <Pin size={11} strokeWidth={1.9} className="thread-pinned-icon" />
-                  )}
-                  {isRenaming ? (
-                    <input
-                      ref={renameInputRef}
-                      className="thread-rename-input"
-                      value={renameDraft}
-                      onChange={(e) => setRenameDraft(e.target.value)}
-                      onClick={(e) => e.stopPropagation()}
-                      onBlur={() => commitRenameThread(t)}
-                      onKeyDown={(e) => {
-                        e.stopPropagation();
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          commitRenameThread(t);
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault();
-                          setRenamingThreadId(null);
-                        }
-                      }}
-                    />
-                  ) : (
-                    <>
-                      <SidebarThreadTitle
-                        thread={t}
-                        projectName={project.name}
-                        disabled={!open || isResizing || Boolean(contextMenu)}
-                      />
-                      {t.engine && t.engine !== 'pi' && (
-                        <span className={`thread-engine-tag engine-${t.engine}`}>
-                          {t.engine === 'agy'
-                            ? 'AGY'
-                            : t.engine === 'codex'
-                              ? 'Codex'
-                              : t.engine.slice(0, 8)}
-                        </span>
-                      )}
-                      <button
-                        className="thread-row-delete"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onRemoveThread(t.id);
-                        }}
-                        title="归档会话"
-                      >
-                        <Archive size={12} />
-                      </button>
-                    </>
-                  )}
-                </div>
-              );
-            })}
-            {hiddenCount > 0 && (
-              <button
-                className="expand-more-btn"
-                onClick={() =>
-                  setExpandedLimits((prev) => ({ ...prev, [project.id]: true }))
-                }
-              >
-                展开显示（还有 {hiddenCount} 条）
-              </button>
+        <div className={`project-threads-collapse ${isCollapsed ? 'is-collapsed' : ''}`}>
+          <div className="project-threads-collapse-inner">
+            {projThreads.length === 0 && isSelectedProject && (
+              <div className="sidebar-empty-thread-hint">暂无聊天</div>
             )}
-            {showAll && projThreads.length > 5 && !searchQuery.trim() && (
-              <button
-                className="expand-more-btn"
-                onClick={() =>
-                  setExpandedLimits((prev) => ({ ...prev, [project.id]: false }))
-                }
-              >
-                收起列表
-              </button>
+
+            {projThreads.length > 0 && (
+              <div className="thread-list">
+                {visibleThreads.map((t) =>
+                  renderThreadRow(t, project, { containerCollapsed: isCollapsed }),
+                )}
+                {hiddenCount > 0 && (
+                  <button
+                    className="expand-more-btn"
+                    onClick={() =>
+                      setExpandedLimits((prev) => ({ ...prev, [project.id]: true }))
+                    }
+                  >
+                    展开显示（还有 {hiddenCount} 条）
+                  </button>
+                )}
+                {showAll && projThreads.length > 5 && !searchQuery.trim() && (
+                  <button
+                    className="expand-more-btn"
+                    onClick={() =>
+                      setExpandedLimits((prev) => ({ ...prev, [project.id]: false }))
+                    }
+                  >
+                    收起列表
+                  </button>
+                )}
+              </div>
             )}
           </div>
-        )}
+        </div>
       </div>
     );
   };
@@ -540,23 +695,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </span>
         </div>
         <div className="sidebar-header-actions">
-          <button
-            className={`icon-btn-sm ${onlyActiveFilter ? 'active' : ''}`}
-            onClick={() => setOnlyActiveFilter((v) => !v)}
-            title="仅显示活跃/运行中的对话"
-          >
-            <Filter size={14} strokeWidth={1.8} />
-          </button>
-          <button
-            className={`icon-btn-sm ${searchOpen ? 'active' : ''}`}
-            onClick={() => {
-              setSearchOpen((v) => !v);
-              if (searchOpen) setSearchQuery('');
-            }}
-            title="搜索项目与对话"
-          >
-            <Search size={14} strokeWidth={1.8} />
-          </button>
+          <CodexTooltip label={onlyActiveFilter ? '取消活跃对话筛选' : '仅显示活跃对话'} placement="bottom">
+            <button
+              type="button"
+              className={`icon-btn-sm ${onlyActiveFilter ? 'active' : ''}`}
+              onClick={() => setOnlyActiveFilter((v) => !v)}
+              aria-label="仅显示活跃对话"
+              aria-pressed={onlyActiveFilter}
+            >
+              <Filter size={14} strokeWidth={1.8} />
+            </button>
+          </CodexTooltip>
+          <CodexTooltip label="搜索" shortcut="Ctrl+K" placement="bottom">
+            <button
+              type="button"
+              className={`icon-btn-sm ${searchOpen ? 'active' : ''}`}
+              onClick={() => {
+                setSearchOpen((v) => !v);
+                if (searchOpen) setSearchQuery('');
+              }}
+              aria-label="搜索项目与对话"
+              aria-expanded={searchOpen}
+              aria-keyshortcuts="Control+K Meta+K"
+            >
+              <Search size={14} strokeWidth={1.8} />
+            </button>
+          </CodexTooltip>
         </div>
       </div>
 
@@ -564,6 +728,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="sidebar-search-box">
           <Search size={13} color="#8b92a1" />
           <input
+            ref={searchInputRef}
             autoFocus
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -608,13 +773,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        {pinnedProjects.length > 0 && (
-          <>
-            <div className="sidebar-section-label">
-              <span>置顶</span>
+        {(pinnedThreadEntries.length > 0 || pinnedProjects.length > 0) && (
+          <div className="sidebar-pinned-section">
+            <div className="sidebar-section-label sidebar-pinned-head">
+              <button
+                type="button"
+                className={`sidebar-projects-toggle sidebar-pinned-toggle ${
+                  pinnedSectionCollapsed ? 'is-collapsed' : ''
+                }`}
+                onClick={() => setPinnedSectionCollapsed((v) => !v)}
+              >
+                <span>置顶</span>
+                <ChevronDown size={13} strokeWidth={1.8} className="sidebar-pinned-chevron" />
+              </button>
             </div>
-            {pinnedProjects.map(renderProjectGroup)}
-          </>
+            <div
+              className={`project-threads-collapse ${pinnedSectionCollapsed ? 'is-collapsed' : ''}`}
+            >
+              <div className="project-threads-collapse-inner">
+                {pinnedThreadEntries.length > 0 && (
+                  <div className="pinned-thread-list">
+                    {pinnedThreadEntries.map(({ thread, project }) =>
+                      renderThreadRow(thread, project, {
+                        inPinnedSection: true,
+                        containerCollapsed: pinnedSectionCollapsed,
+                      }),
+                    )}
+                  </div>
+                )}
+                {pinnedProjects.map(renderProjectGroup)}
+              </div>
+            </div>
+          </div>
         )}
 
         <div className="sidebar-section-label codex-projects-head" ref={sortMenuRef}>
@@ -632,24 +822,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
 
           <div className="sidebar-projects-actions">
-            <button
-              type="button"
-              className={`icon-btn-sm ${sortMenuOpen ? 'active' : ''}`}
-              style={{ width: 24, height: 24 }}
-              onClick={() => setSortMenuOpen((v) => !v)}
-              title="筛选与排序项目"
-            >
-              <SlidersHorizontal size={13} strokeWidth={1.8} />
-            </button>
-            <button
-              type="button"
-              className="icon-btn-sm"
-              style={{ width: 24, height: 24 }}
-              onClick={onAddProject}
-              title="创建项目"
-            >
-              <Plus size={14} strokeWidth={1.9} />
-            </button>
+            <CodexTooltip label="筛选与排序项目" placement="top" disabled={sortMenuOpen}>
+              <button
+                type="button"
+                className={`icon-btn-sm ${sortMenuOpen ? 'active' : ''}`}
+                style={{ width: 24, height: 24 }}
+                onClick={() => setSortMenuOpen((v) => !v)}
+                aria-expanded={sortMenuOpen}
+              >
+                <SlidersHorizontal size={13} strokeWidth={1.8} />
+              </button>
+            </CodexTooltip>
+            <CodexTooltip label="新建项目" placement="top">
+              <button
+                type="button"
+                className="icon-btn-sm"
+                style={{ width: 24, height: 24 }}
+                onClick={onAddProject}
+              >
+                <Plus size={14} strokeWidth={1.9} />
+              </button>
+            </CodexTooltip>
           </div>
 
           {sortMenuOpen && (
@@ -707,6 +900,93 @@ export const Sidebar: React.FC<SidebarProps> = ({
           ) : (
             unpinnedProjects.map(renderProjectGroup)
           ))}
+
+        {(() => {
+          const showAllConversations = conversationsExpanded || Boolean(searchQuery.trim());
+          const visibleStandalone = showAllConversations
+            ? standaloneThreads
+            : standaloneThreads.slice(0, 5);
+          const hiddenStandalone = standaloneThreads.length - visibleStandalone.length;
+          const isStandaloneDraft =
+            activeSection === 'chat' &&
+            isDraftNewChat &&
+            draftProjectId === STANDALONE_CONVERSATIONS_PROJECT_ID;
+          return (
+            <div className="sidebar-conversations-section">
+              <div className="sidebar-section-label sidebar-conversations-head">
+                <button
+                  type="button"
+                  className={`sidebar-projects-toggle sidebar-conversations-toggle ${
+                    conversationsCollapsed ? 'is-collapsed' : ''
+                  }`}
+                  onClick={() => setConversationsCollapsed((v) => !v)}
+                >
+                  <span>对话</span>
+                  <ChevronDown
+                    size={13}
+                    strokeWidth={1.8}
+                    className="sidebar-section-chevron"
+                  />
+                </button>
+                <div className="sidebar-projects-actions">
+                  <CodexTooltip label="新建独立对话" placement="bottom">
+                    <button
+                      type="button"
+                      className="icon-btn-sm"
+                      style={{ width: 24, height: 24 }}
+                      onClick={() => onCreateThread(STANDALONE_CONVERSATIONS_PROJECT_ID)}
+                    >
+                      <Plus size={14} strokeWidth={1.9} />
+                    </button>
+                  </CodexTooltip>
+                </div>
+              </div>
+              <div
+                className={`project-threads-collapse ${
+                  conversationsCollapsed ? 'is-collapsed' : ''
+                }`}
+              >
+                <div className="project-threads-collapse-inner">
+                  {standaloneThreads.length === 0 ? (
+                    isStandaloneDraft ? (
+                      <div className="sidebar-empty-thread-hint" style={{ paddingLeft: 10 }}>
+                        暂无独立对话
+                      </div>
+                    ) : null
+                  ) : (
+                    <div className="standalone-thread-list">
+                      {visibleStandalone.map((t) =>
+                        renderThreadRow(t, STANDALONE_CONVERSATIONS_PROJECT, {
+                          containerCollapsed: conversationsCollapsed,
+                        }),
+                      )}
+                      {hiddenStandalone > 0 && (
+                        <button
+                          type="button"
+                          className="expand-more-btn"
+                          onClick={() => setConversationsExpanded(true)}
+                        >
+                          展开显示（还有 {hiddenStandalone} 条）
+                        </button>
+                      )}
+                      {showAllConversations &&
+                        standaloneThreads.length > 5 &&
+                        !searchQuery.trim() && (
+                          <button
+                            type="button"
+                            className="expand-more-btn"
+                            onClick={() => setConversationsExpanded(false)}
+                          >
+                            收起列表
+                          </button>
+                        )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {contextMenu &&
@@ -837,9 +1117,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <span className="sidebar-context-shortcut">Ctrl + Alt + F</span>
                     </button>
 
-                    <div className="sidebar-context-divider" />
-
-                    {renderOpenInSubmenu(contextMenu.project.path)}
+                    {contextMenu.project.path ? (
+                      <>
+                        <div className="sidebar-context-divider" />
+                        {renderOpenInSubmenu(contextMenu.project.path)}
+                      </>
+                    ) : null}
 
                     <div className="sidebar-context-divider" />
 
@@ -850,14 +1133,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       onClick={() => {
                         const id = contextMenu.thread.id;
                         closeContextMenu();
-                        onRemoveThread(id);
+                        onArchiveThread(id);
                       }}
                     >
                       <span className="sidebar-context-item-left">
                         <Archive size={15} strokeWidth={1.75} />
-                        <span>归档会话</span>
+                        <span>归档聊天</span>
                       </span>
                       <span className="sidebar-context-shortcut">Ctrl + Shift + A</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="sidebar-context-item danger"
+                      onMouseEnter={() => setOpenInSubmenuOpen(false)}
+                      onClick={() => {
+                        const id = contextMenu.thread.id;
+                        closeContextMenu();
+                        onRemoveThread(id);
+                      }}
+                    >
+                      <span className="sidebar-context-item-left">
+                        <Trash2 size={15} strokeWidth={1.75} />
+                        <span>永久删除</span>
+                      </span>
                     </button>
                   </>
                 ) : (

@@ -9,6 +9,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import type { ActiveNavSection, RightPanelTab } from '../types/pi';
+import { CodexTooltip } from './CodexTooltip';
 
 interface IconRailProps {
   activeSection: ActiveNavSection;
@@ -25,77 +26,81 @@ export const IconRail: React.FC<IconRailProps> = ({
   rightPanelOpen,
   rightPanelTab,
   onOpenRightTab,
-  enabledPluginCount,
 }) => {
   return (
     <aside className="icon-rail">
       <div className="rail-group">
-        <button
-          className={`rail-btn ${activeSection === 'chat' ? 'active' : ''}`}
-          onClick={() => onSelectSection('chat')}
-          title="项目与对话"
-        >
-          <Home size={17} strokeWidth={1.85} />
-        </button>
+        <CodexTooltip label="项目与对话" placement="right">
+          <button
+            className={`rail-btn ${activeSection === 'chat' ? 'active' : ''}`}
+            onClick={() => onSelectSection('chat')}
+          >
+            <Home size={17} strokeWidth={1.85} />
+          </button>
+        </CodexTooltip>
 
-        <button
-          className={`rail-btn ${activeSection === 'chat' && rightPanelOpen && rightPanelTab === 'newtab' ? 'active' : ''}`}
-          onClick={() => {
-            onSelectSection('chat');
-            onOpenRightTab('newtab');
-          }}
-          title="工作区浏览器面板"
-        >
-          <FolderOpen size={17} strokeWidth={1.75} />
-        </button>
+        <CodexTooltip label="工作区浏览器" placement="right">
+          <button
+            className={`rail-btn ${activeSection === 'chat' && rightPanelOpen && rightPanelTab === 'newtab' ? 'active' : ''}`}
+            onClick={() => {
+              onSelectSection('chat');
+              onOpenRightTab('newtab');
+            }}
+          >
+            <FolderOpen size={17} strokeWidth={1.75} />
+          </button>
+        </CodexTooltip>
 
-        <button
-          className={`rail-btn ${activeSection === 'automations' ? 'active' : ''}`}
-          onClick={() => onSelectSection('automations')}
-          title="自动化指令与模板"
-        >
-          <CalendarClock size={17} strokeWidth={1.75} />
-        </button>
+        <CodexTooltip label="自动化" placement="right">
+          <button
+            className={`rail-btn ${activeSection === 'automations' ? 'active' : ''}`}
+            onClick={() => onSelectSection('automations')}
+          >
+            <CalendarClock size={17} strokeWidth={1.75} />
+          </button>
+        </CodexTooltip>
 
-        <button
-          className={`rail-btn ${activeSection === 'plugins' ? 'active' : ''}`}
-          onClick={() => onSelectSection('plugins')}
-          title="插件、技能与规则"
-          aria-label="插件、技能与规则"
-        >
-          <Blocks size={17} strokeWidth={1.75} />
-        </button>
+        <CodexTooltip label="插件、技能与规则" placement="right">
+          <button
+            className={`rail-btn ${activeSection === 'plugins' ? 'active' : ''}`}
+            onClick={() => onSelectSection('plugins')}
+          >
+            <Blocks size={17} strokeWidth={1.75} />
+          </button>
+        </CodexTooltip>
 
-        <button
-          className={`rail-btn ${activeSection === 'chat' && rightPanelOpen && rightPanelTab === 'changes' ? 'active' : ''}`}
-          onClick={() => {
-            onSelectSection('chat');
-            onOpenRightTab('changes');
-          }}
-          title="Git 变更与会话分支树"
-        >
-          <GitBranch size={17} strokeWidth={1.75} />
-        </button>
+        <CodexTooltip label="变更与分支" placement="right">
+          <button
+            className={`rail-btn ${activeSection === 'chat' && rightPanelOpen && rightPanelTab === 'changes' ? 'active' : ''}`}
+            onClick={() => {
+              onSelectSection('chat');
+              onOpenRightTab('changes');
+            }}
+          >
+            <GitBranch size={17} strokeWidth={1.75} />
+          </button>
+        </CodexTooltip>
 
-        <button
-          className={`rail-btn ${activeSection === 'settings' ? 'active' : ''}`}
-          onClick={() => onSelectSection('settings')}
-          title="设置"
-        >
-          <SlidersHorizontal size={17} strokeWidth={1.75} />
-        </button>
+        <CodexTooltip label="偏好设置" placement="right">
+          <button
+            className={`rail-btn ${activeSection === 'settings' ? 'active' : ''}`}
+            onClick={() => onSelectSection('settings')}
+          >
+            <SlidersHorizontal size={17} strokeWidth={1.75} />
+          </button>
+        </CodexTooltip>
       </div>
 
       <div className="rail-group">
-        <button
-          className={`rail-settings ${activeSection === 'settings' ? 'active' : ''}`}
-          onClick={() => onSelectSection('settings')}
-          title="设置"
-          aria-label="设置"
-          aria-current={activeSection === 'settings' ? 'page' : undefined}
-        >
-          <Settings size={17} strokeWidth={1.75} aria-hidden="true" />
-        </button>
+        <CodexTooltip label="设置" placement="right">
+          <button
+            className={`rail-settings ${activeSection === 'settings' ? 'active' : ''}`}
+            onClick={() => onSelectSection('settings')}
+            aria-current={activeSection === 'settings' ? 'page' : undefined}
+          >
+            <Settings size={17} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </CodexTooltip>
       </div>
     </aside>
   );

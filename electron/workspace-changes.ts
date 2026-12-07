@@ -35,7 +35,29 @@ const SCAN_DEADLINE_MS = 10_000;
 const READ_CONCURRENCY = 24;
 const MAX_FILE_DIFF_CHARS = 200_000;
 const MAX_TOTAL_DIFF_CHARS = 3_000_000;
+const MAX_TOTAL_BACKUP_CHARS = 8_000_000;
 const MYERS_MAX_D = 2_400;
+
+export interface TurnFileBackup {
+  existed: boolean;
+  text?: string;
+}
+
+export interface UndoChangesInspection {
+  reversibleFiles: Array<{
+    path: string;
+    action: 'restore' | 'delete' | 'recreate';
+    added?: number;
+    removed?: number;
+  }>;
+  unreversibleFiles: string[];
+}
+
+export interface UndoRevertResult {
+  restoredCount: number;
+  deletedCount: number;
+  skippedCount: number;
+}
 
 interface SnapshotFileEntry {
   size: number;
@@ -55,6 +77,7 @@ export interface WorkspaceSnapshot {
 
 interface PersistedTurnChanges extends TurnChangesRecord {
   diffs: Record<string, string>;
+  beforeFiles?: Record<string, TurnFileBackup>;
 }
 
 interface ActiveTurnState {
@@ -434,10 +457,27 @@ function capDiffText(diff: string): string {
 export function diffWorkspaceSnapshots(
   baseline: WorkspaceSnapshot,
   current: WorkspaceSnapshot
-): { files: GitChangedFile[]; diffs: Record<string, string> } {
+): {
+  files: GitChangedFile[];
+  diffs: Record<string, string>;
+  beforeFiles: Record<string, TurnFileBackup>;
+} {
   const files: GitChangedFile[] = [];
   const diffs: Record<string, string> = {};
+  const beforeFiles: Record<string, TurnFileBackup> = Object.create(null);
   let totalDiffChars = 0;
+  let totalBackupChars = 0;
+
+  const storeBackup = (relPath: string, backup: TurnFileBackup) => {
+    if (!backup.existed) {
+      beforeFiles[relPath] = { existed: false };
+      return;
+    }
+    if (typeof backup.text !== 'string') return;
+    if (totalBackupChars + backup.text.length > MAX_TOTAL_BACKUP_CHARS) return;
+    beforeFiles[relPath] = { existed: true, text: backup.text };
+    totalBackupChars += backup.text.length;
+  };
 
   const storeDiff = (relPath: string, diffText: string) => {
     if (!diffText) return;
@@ -461,6 +501,7 @@ export function diffWorkspaceSnapshots(
 
     if (!before && after) {
       // Added
+      storeBackup(relPath, { existed: false });
       if (!after.isBinary && after.text !== undefined) {
         const res = computeUnifiedDiff(relPath, null, after.text);
         files.push({
@@ -481,6 +522,7 @@ export function diffWorkspaceSnapshots(
     if (before && !after) {
       // Deleted
       if (!before.isBinary && before.text !== undefined) {
+        storeBackup(relPath, { existed: true, text: before.text });
         const res = computeUnifiedDiff(relPath, before.text, null);
         files.push({
           status: 'D',
@@ -503,6 +545,7 @@ export function diffWorkspaceSnapshots(
         if (before.text === after.text) continue;
         const res = computeUnifiedDiff(relPath, before.text, after.text);
         if (res.added === 0 && res.removed === 0) continue;
+        storeBackup(relPath, { existed: true, text: before.text });
         files.push({
           status: 'M',
           path: relPath,
@@ -529,7 +572,7 @@ export function diffWorkspaceSnapshots(
     }
   }
 
-  return { files, diffs };
+  return { files, diffs, beforeFiles };
 }
 
 function safeThreadFileName(threadId: string): string {
@@ -913,7 +956,7 @@ export class WorkspaceChangesTracker {
       if (!baseline || active.cancelled) return null;
       const current = await captureWorkspaceSnapshot(active.cwd).catch(() => null);
       if (!current || active.cancelled) return null;
-      const { files, diffs } = diffWorkspaceSnapshots(baseline, current);
+      const { files, diffs, beforeFiles } = diffWorkspaceSnapshots(baseline, current);
       if (files.length === 0) return null;
       const record: PersistedTurnChanges = {
         id: randomUUID(),
@@ -924,6 +967,7 @@ export class WorkspaceChangesTracker {
         capturedAt: finishedAt,
         files,
         diffs,
+        beforeFiles,
       };
       const records = [...this.loadPersistedRecords(threadId), record];
       this.persistedCache.set(threadId, records);
@@ -936,6 +980,185 @@ export class WorkspaceChangesTracker {
 
   listTurnChanges(threadId: string): TurnChangesRecord[] {
     return this.loadRecords(threadId).map((record) => this.toSummary(record));
+  }
+
+  private async collectRecordsSince(
+    threadId: string,
+    sinceTimestamp: number
+  ): Promise<{ cwd: string; records: PersistedTurnChanges[] }> {
+    const records = this.loadRecords(threadId).filter((record) => {
+      const anchor = record.assistantAt ?? record.capturedAt;
+      return anchor >= sinceTimestamp || record.capturedAt >= sinceTimestamp;
+    });
+    let cwd = records[0]?.cwd || this.resolveThreadContext?.(threadId)?.cwd || '';
+
+    const active = this.activeTurns.get(threadId);
+    if (active && active.startedAt >= sinceTimestamp - 5000) {
+      cwd = cwd || active.cwd;
+      try {
+        const baseline = await active.baselinePromise;
+        if (baseline && fs.existsSync(active.cwd)) {
+          const current = await captureWorkspaceSnapshot(active.cwd).catch(() => null);
+          if (current) {
+            const { files, diffs, beforeFiles } = diffWorkspaceSnapshots(baseline, current);
+            if (files.length > 0) {
+              records.push({
+                id: 'active-turn',
+                threadId,
+                cwd: active.cwd,
+                startedAt: active.startedAt,
+                capturedAt: Date.now(),
+                files,
+                diffs,
+                beforeFiles,
+              });
+            }
+          }
+        }
+      } catch {
+        // ignore live snapshot errors
+      }
+    }
+
+    records.sort((a, b) => a.capturedAt - b.capturedAt);
+    return { cwd, records };
+  }
+
+  private buildUndoPlan(records: PersistedTurnChanges[]): {
+    backups: Map<string, TurnFileBackup>;
+    unreversible: Set<string>;
+  } {
+    const backups = new Map<string, TurnFileBackup>();
+    const unreversible = new Set<string>();
+    // Walk newest -> oldest so the earliest pre-turn state wins for each path.
+    for (let i = records.length - 1; i >= 0; i--) {
+      const rec = records[i];
+      for (const file of rec.files) {
+        const relPath = file.path;
+        const backup = rec.beforeFiles && Object.hasOwn(rec.beforeFiles, relPath)
+          ? rec.beforeFiles[relPath]
+          : undefined;
+        if (backup) {
+          backups.set(relPath, backup);
+          unreversible.delete(relPath);
+        } else {
+          backups.delete(relPath);
+          unreversible.add(relPath);
+        }
+      }
+    }
+    return { backups, unreversible };
+  }
+
+  async inspectUndoChanges(threadId: string, sinceTimestamp: number): Promise<UndoChangesInspection> {
+    const { cwd, records } = await this.collectRecordsSince(threadId, sinceTimestamp);
+    const { backups, unreversible } = this.buildUndoPlan(records);
+    const rootResolved = cwd ? path.resolve(cwd) : '';
+    const reversibleFiles = [...backups.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([relPath, backup]) => {
+        if (!backup.existed) {
+          return { path: relPath, action: 'delete' as const };
+        }
+        const targetText = typeof backup.text === 'string' ? backup.text : '';
+        if (rootResolved) {
+          const absPath = path.resolve(rootResolved, relPath);
+          const relCheck = path.relative(rootResolved, absPath);
+          if (relCheck && !relCheck.startsWith('..') && !path.isAbsolute(relCheck)) {
+            if (!fs.existsSync(absPath)) {
+              const lineCount = splitTextLines(targetText).length;
+              return {
+                path: relPath,
+                action: 'recreate' as const,
+                added: lineCount,
+                removed: 0,
+              };
+            }
+            try {
+              const currentText = fs.readFileSync(absPath, 'utf-8');
+              const diffRes = computeUnifiedDiff(relPath, currentText, targetText);
+              return {
+                path: relPath,
+                action: 'restore' as const,
+                added: diffRes.added,
+                removed: diffRes.removed,
+              };
+            } catch {
+              // fall through to generic restore
+            }
+          }
+        }
+        return { path: relPath, action: 'restore' as const };
+      });
+    const unreversibleFiles = [...unreversible].sort((a, b) => a.localeCompare(b));
+    return { reversibleFiles, unreversibleFiles };
+  }
+
+  async revertChangesSince(
+    threadId: string,
+    sinceTimestamp: number,
+    revertFiles: boolean
+  ): Promise<UndoRevertResult> {
+    const { cwd, records } = await this.collectRecordsSince(threadId, sinceTimestamp);
+    const { backups, unreversible } = this.buildUndoPlan(records);
+    this.activeTurns.delete(threadId);
+    for (const active of this.finishingTurns) {
+      if (active.threadId === threadId) active.cancelled = true;
+    }
+
+    let restoredCount = 0;
+    let deletedCount = 0;
+    let skippedCount = revertFiles ? unreversible.size : 0;
+
+    if (revertFiles && cwd && fs.existsSync(cwd)) {
+      const rootResolved = path.resolve(cwd);
+      const isInsideRoot = (candidate: string) => {
+        const rel = path.relative(rootResolved, candidate);
+        return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+      };
+
+      for (const [relPath, backup] of backups.entries()) {
+        const absPath = path.resolve(rootResolved, relPath);
+        if (!isInsideRoot(absPath)) {
+          skippedCount++;
+          continue;
+        }
+        try {
+          if (!backup.existed) {
+            if (fs.existsSync(absPath)) {
+              fs.rmSync(absPath, { force: true });
+            }
+            deletedCount++;
+          } else if (typeof backup.text === 'string') {
+            fs.mkdirSync(path.dirname(absPath), { recursive: true });
+            fs.writeFileSync(absPath, backup.text, 'utf-8');
+            restoredCount++;
+          } else {
+            skippedCount++;
+          }
+        } catch {
+          skippedCount++;
+        }
+      }
+    }
+
+    const remaining = this.loadPersistedRecords(threadId).filter((record) => {
+      const anchor = record.assistantAt ?? record.capturedAt;
+      return anchor < sinceTimestamp && record.capturedAt < sinceTimestamp;
+    });
+    this.persistedCache.set(threadId, remaining);
+    this.derivedCache.delete(threadId);
+    if (remaining.length === 0) {
+      try {
+        fs.rmSync(path.join(this.cacheDir, safeThreadFileName(threadId)), { force: true });
+      } catch {
+        // ignore
+      }
+    } else {
+      this.saveToDisk(threadId, remaining);
+    }
+
+    return { restoredCount, deletedCount, skippedCount };
   }
 
   getTurnDiff(threadId: string, filePath?: string, recordId?: string): string {

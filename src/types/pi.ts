@@ -1,5 +1,8 @@
 import type { BrowserControlState } from '../../electron/browser-protocol';
+export { STANDALONE_CONVERSATIONS_PROJECT_ID } from '../../electron/types';
 import type {
+  QueuedMessageMode,
+  SendMessageShortcut,
   BrowserHistoryEntry,
   BrowserSettings,
   CodeReviewRefs,
@@ -19,6 +22,7 @@ import type {
   OfficialModelPrice,
   OfficialPriceTier,
   OfficialPricingUpdate,
+  PluginAuthGuide,
   PluginCatalogItem,
   PluginEnvField,
   PluginMcpServerSpec,
@@ -29,6 +33,8 @@ import type {
   UserQuestion,
 } from '../../electron/types';
 export type {
+  QueuedMessageMode,
+  SendMessageShortcut,
   SavePluginEnvResult,
   CodeReviewRefs,
   CodeReviewTarget,
@@ -48,6 +54,7 @@ export type {
   OfficialModelPrice,
   OfficialPriceTier,
   OfficialPricingUpdate,
+  PluginAuthGuide,
   PluginCatalogItem,
   PluginEnvField,
   PluginMcpServerSpec,
@@ -125,6 +132,9 @@ export interface ThreadItem {
   createdAt: number;
   updatedAt: number;
   pinned?: boolean;
+  pinnedAt?: number;
+  archived?: boolean;
+  archivedAt?: number;
   permissionMode: PermissionMode;
   codeReview?: true;
   engine?: AgentEngine;
@@ -228,6 +238,8 @@ export interface AppSettings {
   memory?: MemorySettings;
   browser?: BrowserSettings;
   defaultPermissionMode: PermissionMode;
+  queuedMessageMode?: QueuedMessageMode;
+  sendMessageShortcut?: SendMessageShortcut;
   appendSystemPrompt: string;
   autoCompaction: boolean;
   autoRetry: boolean;
@@ -275,6 +287,7 @@ export interface PiRuntimeStatus {
   error?: string;
   pid?: number;
   enabledSkillCount: number;
+  agentTeamLoaded?: boolean;
   stderrTail: string[];
 }
 
@@ -292,6 +305,7 @@ export interface PiModel {
   provider: string;
   contextWindow?: number;
   reasoning?: boolean;
+  supportedEfforts?: string[];
 }
 
 export type UsageTimeRange = 'all' | '30d' | '7d' | 'today';
@@ -406,6 +420,7 @@ export interface CliQuotaItem {
   updatedAt?: number;
   windows: CliQuotaWindow[];
   note?: string;
+  syncError?: string;
 }
 
 export interface PiSessionStats {
@@ -448,7 +463,7 @@ export interface PlanChecklistItem {
 }
 
 export interface AssistantStep {
-  kind: 'thought' | 'commentary' | 'tool';
+  kind: 'thought' | 'commentary' | 'tool' | 'compaction';
   id: string;
   text?: string;
   toolId?: string;
@@ -559,6 +574,7 @@ export interface ThreadRuntimeData {
   pendingDialogs: ExtensionUIDialogRequest[];
   activeStatusText?: string;
   runStartedAt?: number;
+  preparingPrompt?: boolean;
   loaded: boolean;
 }
 
@@ -607,6 +623,7 @@ declare global {
       registerBrowserGuest: (guestId: number, panelId: string) => Promise<void>;
       selectBrowserTarget: (threadId: string, tabId: string | null, expectedUrl?: string) => Promise<BrowserControlState>;
       onActivateBrowserGuest: (cb: (panelId: string) => void) => () => void;
+      onBrowserStateChanged: (cb: () => void) => () => void;
       getBrowserState: () => Promise<{
         defaultDownloadDir: string;
         history: BrowserHistoryEntry[];
@@ -614,9 +631,9 @@ declare global {
       pickBrowserDownloadDir: () => Promise<string | null>;
       recordBrowserHistory: (entry: { url: string; title?: string }) => Promise<boolean>;
       clearBrowserHistory: () => Promise<boolean>;
-      getUsageAnalytics: (range?: UsageTimeRange) => Promise<UsageAnalyticsReport>;
+      getUsageAnalytics: (range?: UsageTimeRange, forceRefresh?: boolean) => Promise<UsageAnalyticsReport>;
       updateOfficialPricing: (range: UsageTimeRange) => Promise<OfficialPricingUpdate>;
-      getCliQuotas: () => Promise<CliQuotaItem[]>;
+      getCliQuotas: (forceRefresh?: boolean) => Promise<CliQuotaItem[]>;
       updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
 
       pickProjectFolder: () => Promise<string | null>;
@@ -655,12 +672,41 @@ declare global {
         engine?: AgentEngine
       ) => Promise<ThreadItem>;
       updateThread: (id: string, patch: Partial<ThreadItem>) => Promise<ThreadItem | null>;
+      archiveThread: (id: string) => Promise<ThreadItem | null>;
+      unarchiveThread: (id: string) => Promise<ThreadItem | null>;
       removeThread: (id: string) => Promise<boolean>;
       readThreadCachedMessages: (threadId: string) => Promise<{ messages: any[] }>;
       branchThreadToNewChat: (
         threadId: string,
         messageTimestamp?: number
       ) => Promise<ThreadItem>;
+      inspectThreadUndo: (
+        threadId: string,
+        messageTimestamp: number
+      ) => Promise<{
+        reversibleFiles: Array<{
+          path: string;
+          action: 'restore' | 'delete' | 'recreate';
+          added?: number;
+          removed?: number;
+        }>;
+        unreversibleFiles: string[];
+      }>;
+      undoThreadToMessage: (
+        threadId: string,
+        payload: {
+          userMessageIndex: number;
+          messageTimestamp: number;
+          messageText?: string;
+          revertFiles?: boolean;
+        }
+      ) => Promise<{
+        ok?: boolean;
+        cancelled?: boolean;
+        restoredCount: number;
+        deletedCount: number;
+        skippedCount: number;
+      }>;
 
       checkCliEngines: () => Promise<{
         hostname: string;
@@ -758,6 +804,23 @@ declare global {
       authPluginMcp: (
         serverKey: string
       ) => Promise<{ started: boolean; authUrl?: string; error?: string }>;
+      browserLoginPlugin: (pluginId: string) => Promise<{
+        mode: 'imported' | 'device-flow' | 'web-prefilled' | 'cli-browser' | 'error';
+        saved?: boolean;
+        userCode?: string;
+        authUrl?: string;
+        message?: string;
+        error?: string;
+      }>;
+      onPluginBrowserLoginEvent: (
+        cb: (payload: {
+          pluginId: string;
+          type: 'device_code' | 'success' | 'error';
+          userCode?: string;
+          verificationUri?: string;
+          message?: string;
+        }) => void
+      ) => () => void;
       getPluginMcpAuthStatus: () => Promise<Record<string, boolean>>;
       onPluginMcpAuthChanged: (
         cb: (payload: { serverKey: string; authorized: boolean }) => void
@@ -904,6 +967,22 @@ declare global {
         provider: string,
         noBrowser?: boolean
       ) => Promise<{ started: boolean; provider: string; authUrl?: string }>;
+      respondPiOAuthPrompt: (promptId: string, value: string) => Promise<{ ok: boolean }>;
+      cancelPiOAuthLogin: () => Promise<{ ok: boolean }>;
+      onPiOAuthEvent: (cb: (payload: {
+        provider: string;
+        type: 'starting' | 'auth_url' | 'device_code' | 'prompt' | 'prompt_cancelled' | 'info' | 'success' | 'cancelled' | 'error';
+        url?: string;
+        instructions?: string;
+        verificationUri?: string;
+        userCode?: string;
+        promptId?: string;
+        promptType?: 'text' | 'secret' | 'select' | 'manual_code' | string;
+        message?: string;
+        placeholder?: string;
+        options?: Array<{ id: string; label: string; description?: string }>;
+        providerName?: string;
+      }) => void) => () => void;
       logoutProvider: (provider: string) => Promise<{ ok: boolean }>;
       exportPiConfigBundle: () => Promise<{ cancelled: boolean; path?: string }>;
       importPiConfigBundle: () => Promise<{ cancelled: boolean; imported?: string[] }>;

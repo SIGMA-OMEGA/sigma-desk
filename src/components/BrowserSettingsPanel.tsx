@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Globe, Plus, Trash2, X } from 'lucide-react';
+import { Check, Copy, FolderOpen, Globe, Plus, Trash2, X } from 'lucide-react';
 import { OptionDropdown, type OptionDropdownItem } from './OptionDropdown';
 import type { AppSettings, BrowserHistoryEntry, BrowserSettings } from '../types/pi';
 import type { BrowserControlState, BrowserTarget } from '../../electron/browser-protocol';
@@ -11,9 +11,9 @@ interface BrowserSettingsPanelProps {
 }
 
 const ACTUATION_OPTIONS: Array<OptionDropdownItem<NonNullable<BrowserSettings['actuationMode']>>> = [
-  { value: 'review', label: '每次审查', description: '浏览器代理执行任意点击、输入或跳转前均需确认' },
-  { value: 'default', label: '默认', description: '访问敏感操作或未授权域名时先询问确认' },
-  { value: 'auto', label: '自动执行', description: '在允许列表范围内自动完成浏览与页面交互' },
+  { value: 'review', label: '每次审查', description: '浏览器代理执行任意点击、输入、按键或跳转前均需确认' },
+  { value: 'default', label: '默认', description: '访问未授权域名或执行提交、删除等敏感操作前先询问确认' },
+  { value: 'auto', label: '自动执行', description: '在允许列表（留空时为所有非禁止域名）内自动浏览与交互；网页脚本仍单独确认' },
   { value: 'disabled', label: '仅手动浏览', description: '关闭浏览器代理操作，仅允许手动在内置浏览器查看网页' },
 ];
 
@@ -70,8 +70,9 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
       if (active) setConnection(state);
     }).catch(() => {});
     void refresh();
-    const timer = setInterval(refresh, 3000);
-    return () => { active = false; clearInterval(timer); };
+    const offChanged = window.piDesktop?.onBrowserStateChanged?.(refresh);
+    const timer = setInterval(refresh, 4000);
+    return () => { active = false; offChanged?.(); clearInterval(timer); };
   }, []);
 
   const updateBrowser = (patch: Partial<BrowserSettings>, toast?: string) => {
@@ -119,6 +120,10 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
   };
 
   const effectiveDownloadDir = browser.downloadLocation || defaultDownloadDir || '系统默认下载目录';
+  const isEdge = browser.agentBrowser === 'edge-existing';
+  const companionBrowserName = isEdge ? 'Edge' : 'Chrome';
+  const extensionPage = isEdge ? 'edge://extensions' : 'chrome://extensions';
+  const pairedProfiles = connection?.connections.filter((profile) => profile.browser === browser.agentBrowser) ?? [];
 
   return (
     <>
@@ -274,32 +279,82 @@ export const BrowserSettingsPanel: React.FC<BrowserSettingsPanelProps> = ({
 
         {browser.agentBrowser !== 'builtin' && (
           <div className="codex-setting-row">
-            <div className="codex-setting-meta browser-companion-settings">
-              <div className="codex-setting-title">Desk 浏览器扩展</div>
-              <div className="codex-setting-desc">
-                在 {browser.agentBrowser === 'edge-existing' ? 'edge://extensions' : 'chrome://extensions'} 开启开发人员模式，加载扩展文件夹。然后在扩展图标中输入连接码。
-              </div>
-              {connection?.companionError && <p role="status">{connection.companionError}</p>}
-              <div className="browser-companion-actions">
-                <button type="button" className="btn" onClick={() => void window.piDesktop.showBrowserExtension().then((error) => {
-                  if (error) onNotify(error);
-                }).catch((error) => onNotify(error.message))}>打开扩展文件夹</button>
-                <button type="button" className="btn" disabled={Boolean(connection?.companionError)} onClick={() => void window.piDesktop.makeBrowserPairCode().then((value) => {
-                  setPairCode(value);
-                  setCopyStatus(false);
-                }).catch((error) => onNotify(error.message))}>生成连接码</button>
-                {pairCodeValid && <><code>{pairCode.code}</code><button type="button" className="btn" onClick={() =>
-                  void navigator.clipboard.writeText(pairCode.code).then(() => setCopyStatus(true)).catch(() => onNotify('可选中连接码手动复制'))
-                }>{copyStatus ? '已复制' : '复制'}</button></>}
-              </div>
-              {connection?.connections.filter((profile) => profile.browser === browser.agentBrowser).map((profile) => (
-                <div className="browser-companion-profile" key={profile.id}>
-                  <span>{profile.profile} · {profile.online ? '已连接' : '离线'}</span>
-                  <button type="button" className="btn" onClick={() => void window.piDesktop.revokeBrowserProfile(profile.id)
-                    .then(() => window.piDesktop.getBrowserControlState()).then(setConnection).catch((error) => onNotify(error.message))}>解除配对</button>
+            <section className="codex-setting-meta browser-companion-settings" aria-labelledby="browser-companion-title">
+              <h2 id="browser-companion-title" className="codex-setting-title">Desk 浏览器扩展</h2>
+              <p className="codex-setting-desc browser-companion-intro">连接已经打开的 {companionBrowserName}，无需新开窗口。</p>
+
+              <ol className="browser-companion-steps">
+                <li className="browser-companion-step">
+                  <span className="browser-companion-step-number" aria-hidden="true">1</span>
+                  <div className="browser-companion-step-body">
+                    <div className="browser-companion-step-copy">
+                      <h3>安装扩展</h3>
+                      <p>在 <code>{extensionPage}</code> 开启开发者模式，然后加载此文件夹。</p>
+                    </div>
+                    <button type="button" className="btn" onClick={() => void window.piDesktop.showBrowserExtension()
+                      .then((error) => { if (error) onNotify(error); })
+                      .catch((error) => onNotify(error.message))}>
+                      <FolderOpen size={14} aria-hidden="true" />
+                      打开扩展文件夹
+                    </button>
+                  </div>
+                </li>
+                <li className="browser-companion-step">
+                  <span className="browser-companion-step-number" aria-hidden="true">2</span>
+                  <div className="browser-companion-step-body">
+                    <div className="browser-companion-step-copy">
+                      <h3>连接浏览器</h3>
+                      <p>点开 {companionBrowserName} 工具栏里的 Desk 扩展，粘贴连接码。</p>
+                    </div>
+                    <button type="button" className="btn" disabled={Boolean(connection?.companionError)}
+                      onClick={() => void window.piDesktop.makeBrowserPairCode().then((value) => {
+                        setPairCode(value);
+                        setCopyStatus(false);
+                      }).catch((error) => onNotify(error.message))}>
+                      生成连接码
+                    </button>
+                    {pairCodeValid && (
+                      <div className="browser-companion-code">
+                        <div>
+                          <div className="browser-companion-code-label">一次性连接码</div>
+                          <code>{pairCode.code}</code>
+                        </div>
+                        <button type="button" className="btn" onClick={() =>
+                          void navigator.clipboard.writeText(pairCode.code)
+                            .then(() => setCopyStatus(true)).catch(() => onNotify('可选中连接码手动复制'))
+                        }>
+                          {copyStatus ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                          <span aria-live="polite">{copyStatus ? '已复制' : '复制'}</span>
+                        </button>
+                      </div>
+                    )}
+                    {connection?.companionError && (
+                      <p className="browser-companion-error" role="status">{connection.companionError}</p>
+                    )}
+                  </div>
+                </li>
+              </ol>
+
+              {pairedProfiles.length > 0 && (
+                <div className="browser-companion-profiles">
+                  <h3>已配对浏览器</h3>
+                  <ul>
+                    {pairedProfiles.map((profile) => (
+                      <li className="browser-companion-profile" key={profile.id}>
+                        <div className="browser-companion-profile-meta">
+                          <span>{profile.profile}</span>
+                          <small data-online={profile.online}>{profile.online ? '已连接' : '离线'}</small>
+                        </div>
+                        <button type="button" className="btn" onClick={() => void window.piDesktop.revokeBrowserProfile(profile.id)
+                          .then(() => window.piDesktop.getBrowserControlState()).then(setConnection).catch((error) => onNotify(error.message))}>
+                          解除配对
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
-              ))}
-            </div>
+              )}
+            </section>
           </div>
         )}
 

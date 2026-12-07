@@ -3,7 +3,6 @@ import {
   Folder,
   MoreHorizontal,
   ArrowUpRight,
-  PanelRight,
   GitBranch,
   FileCode2,
   RefreshCw,
@@ -14,13 +13,19 @@ import {
   Edit3,
   AlertTriangle,
   ArrowDown,
+  MessageCircle,
 } from 'lucide-react';
-import { MessageItem } from './MessageItem';
+import { CompactionNotice, MessageItem } from './MessageItem';
 import { Composer } from './Composer';
 import { ChangedFilesCard } from './ChangedFilesCard';
+import { CodexTooltip } from './CodexTooltip';
+import { OverlayScrollbar } from './OverlayScrollbar';
+import { PanelToggleIcon } from './PanelToggleIcon';
+import { LiveDotsIcon } from './LiveDotsIcon';
 import type { BrowserTabInfo } from '../../electron/browser-protocol';
 import { matchTurnReviews } from '../turn-reviews';
 import { observedSkills } from '../skill-activity';
+import { STANDALONE_CONVERSATIONS_PROJECT_ID } from '../types/pi';
 import type {
   AgentEngine,
   AttachmentItem,
@@ -36,7 +41,9 @@ import type {
   PermissionMode,
   PiRuntimeStatus,
   ProjectItem,
+  QueuedMessageMode,
   RightPanelTab,
+  SendMessageShortcut,
   ThreadItem,
   ThreadRuntimeData,
   TurnChangesRecord,
@@ -74,6 +81,8 @@ interface ChatViewProps {
   enabledSkillsCount: number;
   agentTeamEnabled: boolean;
   onToggleAgentTeam: (enabled: boolean) => void;
+  queuedMessageMode?: QueuedMessageMode;
+  sendMessageShortcut?: SendMessageShortcut;
   draftText: string;
   attachments: AttachmentItem[];
   setAttachments: React.Dispatch<React.SetStateAction<AttachmentItem[]>>;
@@ -103,11 +112,8 @@ interface ChatViewProps {
   onSelectThinking: (level: string) => void;
   onCompact: () => void;
   onBranchToNewChat: (messageTimestamp: number) => void;
-  onEditUserMessage?: (
-    messageIndex: number,
-    userMessageIndex: number,
-    nextText: string
-  ) => void | Promise<void>;
+  onRequestUndoMessage?: (messageIndex: number, userMessageIndex: number) => void;
+  composerFocusSignal?: number;
   onRespondExtensionUI: (response: Record<string, any>) => Promise<boolean>;
   onCopyText: (text: string) => void;
   onOpenSkills: () => void;
@@ -152,6 +158,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   enabledSkillsCount,
   agentTeamEnabled,
   onToggleAgentTeam,
+  queuedMessageMode = 'steer',
+  sendMessageShortcut = 'enter',
   draftText,
   attachments,
   setAttachments,
@@ -176,7 +184,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onSelectThinking,
   onCompact,
   onBranchToNewChat,
-  onEditUserMessage,
+  onRequestUndoMessage,
+  composerFocusSignal = 0,
   onRespondExtensionUI,
   onCopyText,
   onOpenSkills,
@@ -277,19 +286,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   if (isDraftNewChat || !project || !thread) {
+    const isStandaloneDraft = draftProjectId === STANDALONE_CONVERSATIONS_PROJECT_ID;
     const chosenDraftProj = projects.find((p) => p.id === draftProjectId) ?? null;
     return (
       <div className="canvas-primary">
         <div className="chat-header codex-newchat-topbar">
           <div className="chat-header-left" />
           <div className="chat-header-right">
-            <button
-              className={`icon-btn-sm ${rightPanelOpen ? 'active' : ''}`}
-              onClick={() => onToggleRightPanel()}
-              title="切换右侧面板 (Ctrl+Shift+E)"
+            <CodexTooltip
+              label={rightPanelOpen ? '收起右侧面板' : '展开右侧面板'}
+              shortcut="Ctrl+Shift+E"
+              placement="bottom"
             >
-              <PanelRight size={16} />
-            </button>
+              <button
+                className={`icon-btn-sm ${rightPanelOpen ? 'active' : ''}`}
+                onClick={() => onToggleRightPanel()}
+              >
+                <PanelToggleIcon side="right" open={rightPanelOpen} size={16} />
+              </button>
+            </CodexTooltip>
           </div>
         </div>
 
@@ -335,7 +350,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </svg>
             </div>
 
-            {chosenDraftProj ? (
+            {isStandaloneDraft ? (
+              <h1 className="codex-newchat-heading">今天想聊点什么？</h1>
+            ) : chosenDraftProj ? (
               <h1 className="codex-newchat-heading">
                 我们应该在
                 <button
@@ -381,6 +398,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
           availableThinkingLevels={runtime.availableThinkingLevels}
           agentTeamEnabled={agentTeamEnabled}
           onToggleAgentTeam={draftEngine === 'pi' ? onToggleAgentTeam : undefined}
+          queuedMessageMode={queuedMessageMode}
+          sendMessageShortcut={sendMessageShortcut}
           stats={null}
           commands={runtime.commands}
           codeReviewEnabled={codeReviewEnabled}
@@ -418,13 +437,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const engineLabel =
     activeProviderCfg?.displayName ||
     (activeEngine === 'agy' ? 'Antigravity' : activeEngine === 'codex' ? 'Codex' : activeEngine === 'pi' ? 'Pi' : activeEngine);
+  const waitingForAssistant = runtime.isStreaming &&
+    !runtime.messages.findLast((message) => message.role === 'assistant')?.isStreaming;
+  const waitingLabel = status?.state === 'starting'
+    ? `正在启动 ${engineLabel}…`
+    : runtime.preparingPrompt
+      ? '正在准备对话…'
+      : '等待模型回复…';
 
   return (
     <div className="canvas-primary">
       {/* Top Thread Header (Matches Codex screenshot header) */}
       <div className="chat-header">
         <div className="chat-header-left">
-          <Folder size={15} strokeWidth={1.8} color="#5c6370" style={{ flexShrink: 0 }} />
+          {project.id === STANDALONE_CONVERSATIONS_PROJECT_ID ? (
+            <MessageCircle size={15} strokeWidth={1.8} color="#5c6370" style={{ flexShrink: 0 }} />
+          ) : (
+            <Folder size={15} strokeWidth={1.8} color="#5c6370" style={{ flexShrink: 0 }} />
+          )}
           {editingTitle ? (
             <input
               className="chat-header-title-input"
@@ -483,37 +513,45 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
 
         <div className="chat-header-right" ref={moreMenuRef}>
-          <button
-            className="icon-btn-sm"
-            onClick={() => setMoreMenuOpen((v) => !v)}
-            title="对话操作"
-          >
-            <MoreHorizontal size={16} />
-          </button>
+          <CodexTooltip label="对话操作" placement="bottom" disabled={moreMenuOpen}>
+            <button
+              className="icon-btn-sm"
+              onClick={() => setMoreMenuOpen((v) => !v)}
+            >
+              <MoreHorizontal size={16} />
+            </button>
+          </CodexTooltip>
 
-          <button
-            className="icon-btn-sm"
-            onClick={() => window.piDesktop?.openInExplorer(project.path)}
-            title="在资源管理器中打开项目目录"
-          >
-            <ArrowUpRight size={16} />
-          </button>
+          <CodexTooltip label="打开项目目录" placement="bottom">
+            <button
+              className="icon-btn-sm"
+              onClick={() => window.piDesktop?.openInExplorer(project.path)}
+            >
+              <ArrowUpRight size={16} />
+            </button>
+          </CodexTooltip>
 
-          <button
-            className="icon-btn-sm"
-            onClick={() => onToggleRightPanel('changes')}
-            title="查看变更审阅与 Diff"
-          >
-            <GitBranch size={15} />
-          </button>
+          <CodexTooltip label="变更审阅与 Diff" placement="bottom">
+            <button
+              className="icon-btn-sm"
+              onClick={() => onToggleRightPanel('changes')}
+            >
+              <GitBranch size={15} />
+            </button>
+          </CodexTooltip>
 
-          <button
-            className={`icon-btn-sm ${rightPanelOpen ? 'active' : ''}`}
-            onClick={() => onToggleRightPanel()}
-            title="切换右侧面板 (Ctrl+Shift+E)"
+          <CodexTooltip
+            label={rightPanelOpen ? '收起右侧面板' : '展开右侧面板'}
+            shortcut="Ctrl+Shift+E"
+            placement="bottom"
           >
-            <PanelRight size={16} />
-          </button>
+            <button
+              className={`icon-btn-sm ${rightPanelOpen ? 'active' : ''}`}
+              onClick={() => onToggleRightPanel()}
+            >
+              <PanelToggleIcon side="right" open={rightPanelOpen} size={16} />
+            </button>
+          </CodexTooltip>
 
           {moreMenuOpen && (
             <div className="titlebar-menu-dropdown" style={{ right: 0, left: 'auto', top: 34 }}>
@@ -655,6 +693,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   ? observedSkills(invokedSkill, msg.tools ?? [], skillCatalog)
                   : [];
                 const currentUserOrd = msg.role === 'user' ? ++userOrd : -1;
+                const compactionInTurnId = runtime.isCompacting
+                  ? runtime.messages.find((m) => m.role === 'assistant' && m.isStreaming)?.id
+                  : undefined;
                 const record = reviewsByMessage.get(msg.id);
                 const showGitFallback = turnReviews.length === 0 && !runtime.isStreaming &&
                   msgIdx === lastAssistantIdx && gitReviewFiles.length > 0;
@@ -662,12 +703,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <MessageItem
                     key={msg.id}
                     message={msg}
+                    compacting={msg.id === compactionInTurnId}
                     onCopy={onCopyText}
                     onBranchToNewChat={onBranchToNewChat}
                     skillNames={skillNames}
-                    onEditUserMessage={
-                      msg.role === 'user' && onEditUserMessage
-                        ? (nextText) => onEditUserMessage(msgIdx, currentUserOrd, nextText)
+                    onUndoToMessage={
+                      msg.role === 'user' && onRequestUndoMessage
+                        ? () => onRequestUndoMessage(msgIdx, currentUserOrd)
                         : undefined
                     }
                     changedFilesFooter={record ? (
@@ -734,12 +776,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </div>
             </div>
           ) : null}
+          {runtime.isCompacting && !runtime.messages.some((m) => m.role === 'assistant' && m.isStreaming) && (
+            <CompactionNotice pending />
+          )}
+          {waitingForAssistant && (
+            <div className="chat-awaiting-reply" role="status">
+              <span className="thread-status-dot" aria-hidden="true" />
+              {waitingLabel}
+            </div>
+          )}
           {!runtime.isStreaming && turnReviews.length === 0 &&
             !runtime.messages.some((m) => m.role === 'assistant') && (
               <ChangedFilesCard key={thread.id} files={gitReviewFiles} source="git" onReview={onOpenChangedFileDiff} />
             )}
         </div>
         </div>
+        <OverlayScrollbar scrollRef={timelineRef} contentKey={thread.id} />
         {showScrollDown && (
           <button
             type="button"
@@ -783,6 +835,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         availableThinkingLevels={runtime.availableThinkingLevels}
         agentTeamEnabled={agentTeamEnabled}
         onToggleAgentTeam={activeEngine === 'pi' ? onToggleAgentTeam : undefined}
+        queuedMessageMode={queuedMessageMode}
+        sendMessageShortcut={sendMessageShortcut}
         stats={runtime.stats}
         telemetry={runtime.telemetry}
         turnCount={runtime.messages.filter((m) => m.role === 'user').length}
@@ -801,6 +855,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         queuedFollowUp={runtime.queuedFollowUp}
         pendingDialog={runtime.pendingDialogs[0] ?? codeReviewDialog}
         draftText={draftText}
+        focusSignal={composerFocusSignal}
         attachments={attachments}
         setAttachments={setAttachments}
         onDraftChange={onDraftChange}

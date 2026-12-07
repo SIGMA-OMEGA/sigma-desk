@@ -9,12 +9,14 @@ import {
   BrowserWindow,
   dialog,
   ipcMain,
+  Menu,
   nativeImage,
   net,
   protocol,
   screen,
   session,
   shell,
+  Tray,
   webContents,
 } from 'electron';
 import { autoUpdater } from 'electron-updater';
@@ -30,6 +32,7 @@ import {
 } from './media-gen';
 import { mediaProviderFamily, MINIMAX_MEDIA_MODELS } from './media-provider';
 import { AppStore } from './store';
+import { readPiSessionTranscript, readSessionTranscript } from './session-transcript';
 import { SkillsManager, expandMentionedRules } from './skills-manager';
 import { ensureBuiltinMetaSkills } from './builtin-skills';
 import { prepareCodeReviewPrompt, prepareHistoricalReview } from './code-review';
@@ -39,7 +42,7 @@ import { PluginsManager } from './plugins-manager';
 import { BrowserCompanion } from './browser-companion';
 import { BrowserControl } from './browser-control';
 import { safeBrowserUrl } from './browser-protocol';
-import { PiRpcManager, resolvePiLaunchSpec } from './pi-rpc';
+import { PiRpcManager, resolvePiLaunchSpec, resolvePiPackageIndexPath } from './pi-rpc';
 import { AgyAcpManager } from './agy-acp';
 import { CodexRpcManager } from './codex-rpc';
 import {
@@ -91,6 +94,8 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
 let appUpdates: AppUpdates | undefined;
 let store: AppStore;
 let skillsManager: SkillsManager;
@@ -105,6 +110,80 @@ let codexManager: CodexRpcManager;
 let workspaceChangesTracker: WorkspaceChangesTracker;
 
 const activeSilentAuthProcs = new Map<string, ChildProcessWithoutNullStreams>();
+const pendingBrowserConfirmations = new Map<string, { threadId: string; finish: (confirmed: boolean) => void }>();
+let browserStateNotifyTimer: NodeJS.Timeout | null = null;
+
+function sendBrowserConfirmEvent(threadId: string, event: Record<string, any>) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('pi:event', { threadId, event });
+  }
+}
+
+function notifyBrowserStateChanged() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (browserStateNotifyTimer) return;
+  browserStateNotifyTimer = setTimeout(() => {
+    browserStateNotifyTimer = null;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('browser:state-changed');
+    }
+  }, 150);
+}
+
+function cancelPendingBrowserConfirmations() {
+  for (const pending of [...pendingBrowserConfirmations.values()]) {
+    pending.finish(false);
+  }
+}
+
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  mainWindow.focus();
+}
+
+function createTray(): void {
+  if (tray) return;
+  const iconPath = path.join(__dirname, '..', 'assets', 'sigma-desk.png');
+  const icon = nativeImage.createFromPath(iconPath);
+  tray = new Tray(icon);
+  tray.setToolTip('Sigma Desk');
+  const contextMenu = Menu.buildFromTemplate([
+    {
+      label: '打开 Sigma Desk',
+      click: () => showMainWindow(),
+    },
+    { type: 'separator' },
+    {
+      label: '退出 Sigma Desk',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(contextMenu);
+  tray.on('click', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      showMainWindow();
+      return;
+    }
+    if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
+      mainWindow.focus();
+    } else {
+      showMainWindow();
+    }
+  });
+  tray.on('double-click', () => showMainWindow());
+}
 
 function stripAnsiCodes(text: string): string {
   return text.replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '');
@@ -115,6 +194,167 @@ function extractFirstHttpUrl(text: string): string | undefined {
   const match = clean.match(/https?:\/\/[^\s"'<>()[\]]+/i);
   if (!match) return undefined;
   return match[0].replace(/[.,;:!?]+$/, '');
+}
+
+let activePiOAuth: { proc: ChildProcessWithoutNullStreams; provider: string } | null = null;
+
+function emitPiOAuthEvent(payload: Record<string, any>): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('pi-auth:oauth-event', payload);
+  }
+}
+
+function cancelActivePiOAuth(): void {
+  const current = activePiOAuth;
+  if (!current) return;
+  activePiOAuth = null;
+  try {
+    if (!current.proc.stdin.destroyed) {
+      current.proc.stdin.write(JSON.stringify({ type: 'cancel' }) + '\n');
+    }
+  } catch {
+    // ignore
+  }
+  setTimeout(() => {
+    try {
+      if (!current.proc.killed) current.proc.kill();
+    } catch {
+      // ignore
+    }
+  }, 250);
+}
+
+function startPiOAuthWorker(
+  provider: string,
+  noBrowser: boolean,
+  authPath: string,
+  modelsPath: string,
+  onSuccess?: () => void
+): Promise<{ started: boolean; provider: string; authUrl?: string; error?: string }> {
+  cancelActivePiOAuth();
+
+  const resolved = resolvePiPackageIndexPath(store.getSettings().piBinaryPath);
+  if (!resolved) {
+    return Promise.resolve({
+      started: false,
+      provider,
+      error: '未找到本机 @earendil-works/pi-coding-agent 包，请确认已安装 Pi CLI（npm i -g @earendil-works/pi-coding-agent）。',
+    });
+  }
+
+  const workerPath = path.join(__dirname, 'pi-oauth-worker.mjs');
+  const proc = spawn(resolved.nodeBin, [workerPath], {
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      ...(resolved.envExtra ?? {}),
+      SIGMA_PI_INDEX_PATH: resolved.indexPath,
+      SIGMA_PI_AUTH_PATH: authPath,
+      SIGMA_PI_MODELS_PATH: modelsPath,
+      SIGMA_PI_PROVIDER: provider,
+      SIGMA_PI_NO_BROWSER: noBrowser ? '1' : '0',
+    },
+  });
+  activePiOAuth = { proc, provider };
+  emitPiOAuthEvent({ type: 'starting', provider });
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdoutBuf = '';
+    let stderrText = '';
+    let openedUrl: string | undefined;
+
+    const finish = (result: { started: boolean; provider: string; authUrl?: string; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      finish({ started: true, provider, authUrl: openedUrl });
+    }, 4000);
+
+    const handleMessage = (msg: Record<string, any>) => {
+      const type = String(msg.type || '');
+      if (type === 'auth_url') {
+        const url = typeof msg.url === 'string' ? msg.url : '';
+        if (url && safeBrowserUrl(url)) {
+          openedUrl = url;
+          if (!noBrowser) {
+            void shell.openExternal(url).catch(() => {});
+          }
+        }
+        emitPiOAuthEvent({ provider, ...msg });
+        finish({ started: true, provider, authUrl: openedUrl });
+      } else if (type === 'device_code') {
+        const uri = typeof msg.verificationUri === 'string' ? msg.verificationUri : '';
+        if (uri && safeBrowserUrl(uri)) {
+          openedUrl = uri;
+          if (!noBrowser && msg.openBrowser !== false) {
+            void shell.openExternal(uri).catch(() => {});
+          }
+        }
+        emitPiOAuthEvent({ provider, ...msg });
+        finish({ started: true, provider, authUrl: openedUrl });
+      } else if (type === 'prompt' || type === 'prompt_cancelled' || type === 'info') {
+        emitPiOAuthEvent({ provider, ...msg });
+        if (type === 'prompt') finish({ started: true, provider, authUrl: openedUrl });
+      } else if (type === 'success') {
+        try {
+          onSuccess?.();
+        } catch {
+          // ignore
+        }
+        emitPiOAuthEvent({ provider, ...msg });
+        finish({ started: true, provider, authUrl: openedUrl });
+      } else if (type === 'cancelled') {
+        emitPiOAuthEvent({ provider, ...msg });
+        finish({ started: false, provider, error: '已取消登录' });
+      } else if (type === 'error') {
+        const error = String(msg.message || 'OAuth 登录失败');
+        emitPiOAuthEvent({ provider, type: 'error', message: error });
+        finish({ started: false, provider, error });
+      }
+    };
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf-8');
+      let nl = stdoutBuf.indexOf('\n');
+      while (nl !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (line) {
+          try {
+            handleMessage(JSON.parse(line));
+          } catch {
+            // ignore non-JSON diagnostic output
+          }
+        }
+        nl = stdoutBuf.indexOf('\n');
+      }
+    });
+
+    proc.stderr.on('data', (chunk: Buffer) => {
+      stderrText += stripAnsiCodes(chunk.toString('utf-8'));
+    });
+
+    proc.on('error', (err) => {
+      if (activePiOAuth?.proc === proc) activePiOAuth = null;
+      emitPiOAuthEvent({ provider, type: 'error', message: err.message });
+      finish({ started: false, provider, error: err.message });
+    });
+
+    proc.on('exit', (code) => {
+      if (activePiOAuth?.proc === proc) activePiOAuth = null;
+      if (code !== 0 && !settled) {
+        const errMsg = stderrText.trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || `OAuth 登录进程异常退出（exit ${code ?? -1}）`;
+        emitPiOAuthEvent({ provider, type: 'error', message: errMsg });
+        finish({ started: false, provider, error: errMsg });
+      }
+    });
+  });
 }
 
 function launchSilentPiAuth(
@@ -361,7 +601,13 @@ function createWindow(): void {
 
   mainWindow.on('resize', scheduleSave);
   mainWindow.on('move', scheduleSave);
-  mainWindow.on('close', persistWindowState);
+  mainWindow.on('close', (event) => {
+    persistWindowState();
+    if (!isQuitting && tray) {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
 
   mainWindow.on('maximize', () => {
     mainWindow?.webContents.send('window:maximized-changed', true);
@@ -407,6 +653,17 @@ function createWindow(): void {
   }
 }
 
+function recordThreadActivity(threadId: string): void {
+  try {
+    if (store.recordThreadActivity(threadId) && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('store:changed', { reason: `thread:activity:${threadId}` });
+    }
+  } catch (err) {
+    // A timestamp write failure shouldn't swallow a completed reply or media result.
+    console.warn('[thread:activity] failed to save run timestamp:', err);
+  }
+}
+
 function registerIpcHandlers(): void {
   const pendingGitSetup = new Set<string>();
   const requireGitProject = (projectId: string) => {
@@ -428,6 +685,7 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('window:close', () => mainWindow?.close());
   ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
+  ipcMain.handle('app:get-version', () => app.getVersion());
   ipcMain.handle('app:check-for-updates', async (event) => {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return;
     if (appUpdates) {
@@ -442,8 +700,8 @@ function registerIpcHandlers(): void {
 
   // Store & Settings
   ipcMain.handle('store:get', () => store.getSnapshot());
-  ipcMain.handle('usage:get-report', (_, { range }: { range?: UsageTimeRange } = {}) =>
-    computeUsageAnalytics(store, range ?? 'all')
+  ipcMain.handle('usage:get-report', (_, { range, forceRefresh }: { range?: UsageTimeRange; forceRefresh?: boolean } = {}) =>
+    computeUsageAnalytics(store, range ?? 'all', { forceRefresh })
   );
   let pricingUpdateInProgress = false;
   ipcMain.handle('usage:update-official-pricing', async (_, { range }: { range: UsageTimeRange }) => {
@@ -456,21 +714,26 @@ function registerIpcHandlers(): void {
       pricingUpdateInProgress = false;
     }
   });
-  ipcMain.handle('usage:get-cli-quotas', async () => {
-    const codexLive = await codexManager.readLiveRateLimits().catch(() => null);
-    return collectCliQuotas(store, codexLive);
+  ipcMain.handle('usage:get-cli-quotas', async (_, { forceRefresh }: { forceRefresh?: boolean } = {}) => {
+    const codexLive = await codexManager.readLiveRateLimits({ forceRefresh }).catch(() => null);
+    return collectCliQuotas(store, codexLive, { forceRefresh });
   });
   ipcMain.handle('settings:update', async (_, patch) => {
     const prev = store.getSettings();
     const updated = store.updateSettings(patch);
+    if (patch && typeof patch === 'object' && 'browser' in patch) {
+      notifyBrowserStateChanged();
+    }
     const teamConfigChanged =
+      prev.disableExtensions !== updated.disableExtensions ||
       prev.agentTeamEnabled !== updated.agentTeamEnabled ||
       prev.agentTeamAllowDynamicModels !== updated.agentTeamAllowDynamicModels ||
       JSON.stringify(prev.agentTeamRoleModels ?? {}) !==
         JSON.stringify(updated.agentTeamRoleModels ?? {});
     if (teamConfigChanged) {
-      // Restart active runtimes in background so the UI switch responds instantaneously
-      void rpcManager.restartAllActiveForSkillsChange().catch(() => {});
+      // Reconnect idle Pi runtimes only when the launch configuration differs.
+      // Streaming runtimes pick up the settings on the next turn.
+      void rpcManager.restartAllActiveForSkillsChange(false).catch(() => {});
     }
     return updated;
   });
@@ -832,6 +1095,13 @@ function registerIpcHandlers(): void {
     return updated;
   });
 
+  ipcMain.handle('thread:archive', async (_, { id }) => {
+    await stopAnyThreadRuntime(id);
+    return store.archiveThread(id);
+  });
+
+  ipcMain.handle('thread:unarchive', (_, { id }) => store.unarchiveThread(id));
+
   ipcMain.handle('thread:remove', async (_, { id }) => {
     await stopAnyThreadRuntime(id);
     workspaceChangesTracker.clearThread(id);
@@ -841,65 +1111,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('thread:read-cached-messages', (_, { threadId }) => {
     const thread = store.getThread(threadId);
-    if (!thread || !thread.sessionFile || !fs.existsSync(thread.sessionFile)) {
-      return { messages: [] };
-    }
-    try {
-      const rawLines = fs
-        .readFileSync(thread.sessionFile, 'utf-8')
-        .split(/\r?\n/)
-        .filter((l) => l.trim().length > 0);
-      const entries: any[] = [];
-      for (const line of rawLines) {
-        try {
-          entries.push(JSON.parse(line));
-        } catch {
-          // ignore malformed line
-        }
-      }
-      if (entries.length === 0) return { messages: [] };
-
-      const byId = new Map<string, any>();
-      let leaf: any = null;
-      for (const entry of entries) {
-        if (entry && typeof entry.id === 'string') {
-          byId.set(entry.id, entry);
-          if (entry.type !== 'session') leaf = entry;
-        }
-      }
-
-      let activeEntries: any[];
-      if (leaf && byId.size > 0) {
-        const chain: any[] = [];
-        const visited = new Set<string>();
-        let cur: any = leaf;
-        while (cur && typeof cur.id === 'string' && !visited.has(cur.id)) {
-          visited.add(cur.id);
-          chain.push(cur);
-          cur = cur.parentId ? byId.get(cur.parentId) : null;
-        }
-        chain.reverse();
-        activeEntries = chain;
-      } else {
-        activeEntries = entries;
-      }
-
-      const messages: any[] = [];
-      for (const entry of activeEntries) {
-        if (entry?.type === 'message' && entry.message) {
-          messages.push(entry.message);
-        } else if (entry?.type === 'compaction' && typeof entry.summary === 'string') {
-          messages.push({
-            role: 'compactionSummary',
-            summary: entry.summary,
-            timestamp: entry.timestamp ? Date.parse(entry.timestamp) || Date.now() : Date.now(),
-          });
-        }
-      }
-      return { messages };
-    } catch {
-      return { messages: [] };
-    }
+    return { messages: readSessionTranscript(thread?.sessionFile) ?? [] };
   });
 
   ipcMain.handle('thread:branch-to-new', (_, { threadId, messageTimestamp }) => {
@@ -1004,6 +1216,127 @@ function registerIpcHandlers(): void {
     return newThread;
   });
 
+  ipcMain.handle(
+    'thread:inspect-undo',
+    async (_, { threadId, messageTimestamp }: { threadId: string; messageTimestamp: number }) => {
+      if (!threadId || !Number.isFinite(messageTimestamp)) {
+        return { reversibleFiles: [], unreversibleFiles: [] };
+      }
+      return await workspaceChangesTracker.inspectUndoChanges(threadId, messageTimestamp);
+    }
+  );
+
+  ipcMain.handle(
+    'thread:undo',
+    async (
+      _,
+      {
+        threadId,
+        userMessageIndex,
+        messageTimestamp,
+        messageText,
+        revertFiles,
+      }: {
+        threadId: string;
+        userMessageIndex: number;
+        messageTimestamp: number;
+        messageText?: string;
+        revertFiles?: boolean;
+      }
+    ) => {
+      const thread = store.getThread(threadId);
+      if (!thread) throw new Error('找不到目标会话');
+      const proto = getThreadProtocol(threadId);
+
+      if (proto === 'pi-rpc') {
+        await rpcManager.sendCommand(threadId, { type: 'abort' }, 5000).catch(() => {});
+        const forkRes = await rpcManager
+          .sendCommand(threadId, { type: 'get_fork_messages' }, 10_000)
+          .catch(() => null);
+        const forkPoints: Array<{ entryId: string; text: string }> = Array.isArray(forkRes?.messages)
+          ? forkRes.messages
+          : [];
+
+        let targetEntryId: string | undefined = forkPoints[userMessageIndex]?.entryId;
+        if (!targetEntryId && forkPoints.length > 0 && messageText) {
+          const origNorm = messageText.trim();
+          for (let i = forkPoints.length - 1; i >= 0; i--) {
+            if (String(forkPoints[i].text || '').trim() === origNorm) {
+              targetEntryId = forkPoints[i].entryId;
+              break;
+            }
+          }
+        }
+
+        if (targetEntryId) {
+          const res = await rpcManager.sendCommand(
+            threadId,
+            { type: 'fork', entryId: targetEntryId },
+            15_000
+          );
+          if (res?.cancelled) {
+            return { cancelled: true, restoredCount: 0, deletedCount: 0, skippedCount: 0 };
+          }
+        } else if (userMessageIndex === 0) {
+          await rpcManager.sendCommand(threadId, { type: 'new_session' }, 15_000);
+        } else {
+          throw new Error('未能定位该历史消息的撤回节点，请先刷新会话后重试');
+        }
+      } else {
+        if (proto === 'acp') {
+          await agyManager.stopRuntime(threadId).catch(() => {});
+        } else {
+          await codexManager.stopRuntime(threadId).catch(() => {});
+        }
+        if (thread.sessionFile && fs.existsSync(thread.sessionFile)) {
+          const rawLines = fs
+            .readFileSync(thread.sessionFile, 'utf-8')
+            .split(/\r?\n/)
+            .filter((l) => l.trim().length > 0);
+          let seenUsers = 0;
+          let cutIdx = -1;
+          for (let i = 0; i < rawLines.length; i++) {
+            try {
+              const obj = JSON.parse(rawLines[i]);
+              if (obj?.type === 'message' && obj?.message?.role === 'user') {
+                const ts = Number(obj.message.timestamp || 0);
+                if (
+                  seenUsers === userMessageIndex ||
+                  (messageTimestamp > 0 && ts > 0 && ts === messageTimestamp)
+                ) {
+                  cutIdx = i;
+                  break;
+                }
+                seenUsers++;
+              }
+            } catch {
+              // ignore malformed jsonl line
+            }
+          }
+          if (cutIdx >= 0) {
+            const kept = rawLines.slice(0, cutIdx);
+            fs.writeFileSync(
+              thread.sessionFile,
+              kept.length > 0 ? `${kept.join('\n')}\n` : '',
+              'utf-8'
+            );
+          }
+        }
+        if (thread.externalSessionId) {
+          store.updateThread(threadId, { externalSessionId: '' });
+        }
+      }
+
+      const revertResult = await workspaceChangesTracker.revertChangesSince(
+        threadId,
+        messageTimestamp,
+        Boolean(revertFiles)
+      );
+      mainWindow?.webContents.send('workspace:turn-changes', { threadId });
+      return { ok: true, cancelled: false, ...revertResult };
+    }
+  );
+
   // CLI Engines (Pi / OpenAI Codex CLI / Antigravity & All ACP CLIs)
   const emitCliLoginEvent = (payload: CliLoginEventPayload) => {
     mainWindow?.webContents.send('cli-engines:login-event', payload);
@@ -1102,6 +1435,17 @@ function registerIpcHandlers(): void {
     }
     const proto = getThreadProtocol(threadId);
     try {
+      if (effectiveCmd?.type === 'get_transcript') {
+        if (proto === 'pi-rpc') {
+          const messages = await readPiSessionTranscript(
+            () => rpcManager.sendCommand(threadId, { type: 'get_entries' }, timeoutMs),
+            thread?.sessionFile,
+          );
+          return { messages };
+        }
+        // External adapters already serve their persisted transcript via get_messages.
+        effectiveCmd = { type: 'get_messages' };
+      }
       if (proto === 'acp') return await agyManager.sendCommand(threadId, effectiveCmd, timeoutMs);
       if (proto === 'codex-app-server') {
         return await codexManager.sendCommand(threadId, effectiveCmd, timeoutMs);
@@ -1115,6 +1459,14 @@ function registerIpcHandlers(): void {
     }
   });
   ipcMain.handle('pi:extension-ui-response', (_, { threadId, response }) => {
+    const browserConfirm = typeof response?.id === 'string'
+      ? pendingBrowserConfirmations.get(response.id)
+      : undefined;
+    if (browserConfirm) {
+      if (browserConfirm.threadId !== threadId) return false;
+      browserConfirm.finish(Boolean(response?.confirmed));
+      return true;
+    }
     const proto = getThreadProtocol(threadId);
     if (proto === 'acp') return agyManager.sendExtensionUIResponse(threadId, response);
     if (proto === 'codex-app-server') return codexManager.sendExtensionUIResponse(threadId, response);
@@ -1269,6 +1621,338 @@ function registerIpcHandlers(): void {
       throw new Error(result.error);
     }
     return result;
+  });
+
+  ipcMain.handle('plugins:browser-login', async (_, { pluginId }: { pluginId: string }) => {
+    const safeId = String(pluginId || '').trim();
+    const catalogItem = pluginsManager.listCatalog().find((item) => item.id === safeId);
+    const guide = catalogItem?.authGuide;
+    if (!guide) {
+      throw new Error('该插件暂不支持一键浏览器登录。');
+    }
+
+    const emitProgress = (payload: Record<string, any>) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('plugins:browser-login-event', { pluginId: safeId, ...payload });
+      }
+    };
+
+    const findCli = (bin: string): string | null => {
+      try {
+        const isWin = process.platform === 'win32';
+        const out = execFileSync(isWin ? 'where.exe' : 'which', [bin], {
+          encoding: 'utf-8',
+          windowsHide: true,
+          timeout: 3000,
+        });
+        const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        if (isWin) {
+          return lines.find((l) => /\.(exe|cmd)$/i.test(l)) ?? lines[0] ?? null;
+        }
+        return lines[0] ?? null;
+      } catch {
+        return null;
+      }
+    };
+
+    if (guide.kind === 'github-browser') {
+      const ghBin = findCli('gh');
+      if (ghBin) {
+        // 1. If already authenticated in local GitHub CLI, import token directly with zero clicks!
+        try {
+          const existingToken = execFileSync(ghBin, ['auth', 'token'], {
+            encoding: 'utf-8',
+            windowsHide: true,
+            timeout: 4000,
+          }).trim();
+          if (existingToken && /^(gh[opusr]_|github_pat_)/i.test(existingToken)) {
+            const saved = pluginsManager.saveEnv(safeId, { GITHUB_PERSONAL_ACCESS_TOKEN: existingToken });
+            await syncActiveSkillsAcrossEngines().catch(() => {});
+            emitProgress({ type: 'success', message: '已自动复用本机 GitHub 登录状态并同步配置！' });
+            return {
+              mode: 'imported',
+              saved: true,
+              mcpSync: saved.mcpSync,
+              message: '已自动复用本机 GitHub 登录状态并同步配置！',
+            };
+          }
+        } catch {
+          // Not logged in yet; proceed to web device flow below.
+        }
+
+        // 2. Launch `gh auth login --web` device flow and open browser directly
+        const sessionKey = `plugin-gh:${safeId}`;
+        const prev = activeSilentAuthProcs.get(sessionKey);
+        if (prev) {
+          activeSilentAuthProcs.delete(sessionKey);
+          try { prev.kill(); } catch { /* ignore */ }
+        }
+        const proc = spawn(
+          ghBin,
+          ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web', '--scopes', 'repo,read:org,workflow'],
+          {
+            shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(ghBin),
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: { ...process.env },
+          }
+        );
+        activeSilentAuthProcs.set(sessionKey, proc);
+
+        return await new Promise((resolve) => {
+          let settled = false;
+          let buf = '';
+          let userCode: string | undefined;
+          let opened = false;
+          let sentEnter = false;
+          const deviceUrl = 'https://github.com/login/device';
+
+          const finish = (res: Record<string, any>) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(res);
+          };
+
+          const timer = setTimeout(() => {
+            if (!opened) {
+              opened = true;
+              void shell.openExternal(deviceUrl).catch(() => {});
+            }
+            finish({
+              mode: 'device-flow',
+              userCode,
+              authUrl: deviceUrl,
+              message: userCode
+                ? `已在浏览器打开 GitHub 授权页，输入验证码 ${userCode} 后将自动保存。`
+                : '已在浏览器打开 GitHub 授权页，完成授权后将自动保存。',
+            });
+          }, 3000);
+
+          const onChunk = (chunk: Buffer) => {
+            buf += stripAnsiCodes(chunk.toString('utf-8'));
+            const codeMatch = buf.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4})\b/);
+            if (codeMatch && !userCode) {
+              userCode = codeMatch[1];
+              emitProgress({ type: 'device_code', userCode, verificationUri: deviceUrl });
+            }
+            if (!sentEnter && /press enter/i.test(buf)) {
+              sentEnter = true;
+              try { proc.stdin.write('\n'); } catch { /* ignore */ }
+            }
+            if (userCode && !opened) {
+              opened = true;
+              void shell.openExternal(deviceUrl).catch(() => {});
+              finish({
+                mode: 'device-flow',
+                userCode,
+                authUrl: deviceUrl,
+                message: `已在浏览器打开 GitHub 授权页，输入验证码 ${userCode} 后将自动保存。`,
+              });
+            }
+          };
+
+          proc.stdout.on('data', onChunk);
+          proc.stderr.on('data', onChunk);
+          proc.on('error', (err) => {
+            if (activeSilentAuthProcs.get(sessionKey) === proc) activeSilentAuthProcs.delete(sessionKey);
+            emitProgress({ type: 'error', message: err.message });
+            finish({ mode: 'error', error: err.message });
+          });
+          proc.on('exit', async (code) => {
+            if (activeSilentAuthProcs.get(sessionKey) === proc) activeSilentAuthProcs.delete(sessionKey);
+            if (code === 0) {
+              try {
+                const token = execFileSync(ghBin, ['auth', 'token'], {
+                  encoding: 'utf-8',
+                  windowsHide: true,
+                  timeout: 4000,
+                }).trim();
+                if (token) {
+                  pluginsManager.saveEnv(safeId, { GITHUB_PERSONAL_ACCESS_TOKEN: token });
+                  await syncActiveSkillsAcrossEngines().catch(() => {});
+                  emitProgress({ type: 'success', message: '已完成 GitHub 浏览器登录并自动保存令牌！' });
+                  finish({ mode: 'imported', saved: true, message: '已完成 GitHub 浏览器登录并自动保存令牌！' });
+                  return;
+                }
+              } catch {
+                // fall through
+              }
+            }
+            const lastErr = buf.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-1)[0] || 'GitHub 登录未完成';
+            emitProgress({ type: 'error', message: lastErr });
+            finish({ mode: 'error', error: lastErr });
+          });
+        });
+      }
+
+      // 3. Fallback when `gh` is not installed: open pre-filled GitHub token page with required scopes checked!
+      const targetUrl = guide.actionUrl || 'https://github.com/settings/tokens/new?description=Sigma+Desk&scopes=repo,read:org,workflow';
+      await shell.openExternal(targetUrl);
+      return {
+        mode: 'web-prefilled',
+        authUrl: targetUrl,
+        message: '已在浏览器打开已预设好权限的 GitHub 令牌页面，拉到底部点击绿色「Generate token」，复制粘贴到下方保存即可。',
+      };
+    }
+
+    if (guide.kind === 'cli-browser') {
+      const isWin = process.platform === 'win32';
+      let cmd = '';
+      let args: string[] = [];
+      let shellMode = false;
+      if (guide.cliLoginId === 'firebase') {
+        const fb = findCli('firebase');
+        if (fb) {
+          cmd = fb;
+          args = ['login'];
+          shellMode = isWin && /\.(cmd|bat)$/i.test(fb);
+        } else {
+          cmd = isWin ? 'cmd.exe' : 'npx';
+          args = isWin ? ['/d', '/c', 'npx', '-y', 'firebase-tools@latest', 'login'] : ['-y', 'firebase-tools@latest', 'login'];
+        }
+      } else if (guide.cliLoginId === 'gmail-oauth') {
+        const gmailDir = path.join(os.homedir(), '.gmail-mcp');
+        const gmailKeysPath = path.join(gmailDir, 'gcp-oauth.keys.json');
+        if (!fs.existsSync(gmailKeysPath)) {
+          // 1. Try reusing an OAuth JSON already configured on another Google Workspace plugin
+          let existingJsonPath: string | null = null;
+          for (const p of store.getPlugins()) {
+            const candidate =
+              p.envValues?.GDRIVE_CREDENTIALS_PATH ||
+              p.envValues?.GOOGLE_OAUTH_CREDENTIALS ||
+              p.envValues?.CREDENTIALS_PATH;
+            if (candidate && fs.existsSync(candidate)) {
+              existingJsonPath = candidate;
+              break;
+            }
+          }
+          // 2. Otherwise let the user pick the downloaded Google OAuth JSON file directly
+          if (!existingJsonPath && mainWindow && !mainWindow.isDestroyed()) {
+            const picked = await dialog.showOpenDialog(mainWindow, {
+              title: '选择从 Google Cloud 下载的 OAuth 凭证 JSON 文件',
+              filters: [{ name: 'Google OAuth JSON', extensions: ['json'] }],
+              properties: ['openFile'],
+            });
+            if (picked.canceled || !picked.filePaths[0]) {
+              return {
+                mode: 'web-prefilled',
+                authUrl: guide.actionUrl,
+                message: '已取消选择凭证文件。若尚未下载，请先点击「前往 Google Cloud 下载凭证」。',
+              };
+            }
+            existingJsonPath = picked.filePaths[0];
+          }
+          if (!existingJsonPath || !fs.existsSync(existingJsonPath)) {
+            throw new Error('请先前往 Google Cloud 下载桌面应用 OAuth JSON 凭证文件，再点击授权。');
+          }
+          fs.mkdirSync(gmailDir, { recursive: true });
+          fs.copyFileSync(existingJsonPath, gmailKeysPath);
+        }
+        cmd = isWin ? 'cmd.exe' : 'npx';
+        args = isWin
+          ? ['/d', '/c', 'npx', '-y', '@gongrzhe/server-gmail-autoauth-mcp', 'auth']
+          : ['-y', '@gongrzhe/server-gmail-autoauth-mcp', 'auth'];
+      } else if (guide.cliLoginId === 'gcloud-adc') {
+        const gcloud = findCli('gcloud');
+        if (!gcloud) {
+          throw new Error('未检测到本机 gcloud CLI，请先安装 Google Cloud CLI 后再点击登录。');
+        }
+        cmd = gcloud;
+        args = ['auth', 'application-default', 'login'];
+        shellMode = isWin && /\.(cmd|bat)$/i.test(gcloud);
+      } else {
+        throw new Error('不支持的浏览器登录方式。');
+      }
+
+      const sessionKey = `plugin-cli:${safeId}`;
+      const prev = activeSilentAuthProcs.get(sessionKey);
+      if (prev) {
+        activeSilentAuthProcs.delete(sessionKey);
+        try { prev.kill(); } catch { /* ignore */ }
+      }
+      const proc = spawn(cmd, args, {
+        shell: shellMode,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env },
+      });
+      activeSilentAuthProcs.set(sessionKey, proc);
+
+      return await new Promise((resolve) => {
+        let settled = false;
+        let out = '';
+        let authUrl: string | undefined;
+        let openedFallback = false;
+
+        const finish = (res: Record<string, any>) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        };
+
+        const timer = setTimeout(() => {
+          finish({
+            mode: 'cli-browser',
+            authUrl,
+            message: '已在浏览器中打开账号登录页面，完成授权后将自动生效。',
+          });
+        }, 3000);
+
+        const onChunk = (chunk: Buffer) => {
+          out += stripAnsiCodes(chunk.toString('utf-8'));
+          const found = extractFirstHttpUrl(out);
+          if (found && !authUrl && !/localhost|127\.0\.0\.1/i.test(found)) {
+            authUrl = found;
+          }
+          if (authUrl && !openedFallback && /(open|visit|browser|navigate)/i.test(out)) {
+            openedFallback = true;
+            void shell.openExternal(authUrl).catch(() => {});
+          }
+          if (authUrl && !settled) {
+            setTimeout(() => {
+              finish({
+                mode: 'cli-browser',
+                authUrl,
+                message: '已在浏览器中打开账号登录页面，完成授权后将自动生效。',
+              });
+            }, 400);
+          }
+        };
+
+        proc.stdout.on('data', onChunk);
+        proc.stderr.on('data', onChunk);
+        proc.on('error', (err) => {
+          if (activeSilentAuthProcs.get(sessionKey) === proc) activeSilentAuthProcs.delete(sessionKey);
+          emitProgress({ type: 'error', message: err.message });
+          finish({ mode: 'error', error: err.message });
+        });
+        proc.on('exit', async (code) => {
+          if (activeSilentAuthProcs.get(sessionKey) === proc) activeSilentAuthProcs.delete(sessionKey);
+          if (code === 0) {
+            await syncActiveSkillsAcrossEngines().catch(() => {});
+            emitProgress({ type: 'success', message: `已完成「${catalogItem?.name || safeId}」浏览器登录！` });
+            finish({ mode: 'cli-browser', saved: true, message: `已完成「${catalogItem?.name || safeId}」浏览器登录！` });
+          } else {
+            const lastErr = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-1)[0] || '浏览器登录未完成';
+            emitProgress({ type: 'error', message: lastErr });
+            finish({ mode: 'error', error: lastErr });
+          }
+        });
+      });
+    }
+
+    if (guide.actionUrl && safeBrowserUrl(guide.actionUrl)) {
+      await shell.openExternal(guide.actionUrl);
+      return {
+        mode: 'web-prefilled',
+        authUrl: guide.actionUrl,
+        message: '已在浏览器中打开官方获取页面，按指引复制凭证并粘贴到下方保存即可。',
+      };
+    }
+
+    throw new Error('该插件未配置浏览器登录入口。');
   });
   ipcMain.handle('plugins:remove', async (_, { id }) => {
     pluginsManager.remove(id);
@@ -1815,20 +2499,42 @@ function registerIpcHandlers(): void {
     }
   );
 
-  // Launch silent browser OAuth subscription login (`pi auth login <provider>`) — no terminal popup
+  // Launch native SDK-backed OAuth login (opens browser directly via shell.openExternal, zero terminal popup)
   ipcMain.handle('pi-auth:oauth-login', async (_, { provider, noBrowser }) => {
     const safeProvider = String(provider || '').trim();
     if (!/^[a-zA-Z0-9._-]+$/.test(safeProvider)) {
       throw new Error('无效的提供商名称');
     }
-    const loginArgs = ['auth', 'login', safeProvider, ...(noBrowser ? ['--no-browser'] : [])];
-    const result = await launchSilentPiAuth(`pi-oauth:${safeProvider}`, loginArgs, () => {
+    const agentDir = getPiAgentDir();
+    const authPath = path.join(agentDir, 'auth.json');
+    const modelsPath = path.join(agentDir, 'models.json');
+    const result = await startPiOAuthWorker(safeProvider, Boolean(noBrowser), authPath, modelsPath, () => {
       void rpcManager.restartAllActiveForSkillsChange().catch(() => {});
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('store:changed', { reason: 'pi-auth:updated' });
+      }
     });
     if (!result.started && result.error) {
       throw new Error(result.error);
     }
     return { started: true, provider: safeProvider, authUrl: result.authUrl };
+  });
+
+  ipcMain.handle('pi-auth:oauth-respond', (_, { promptId, value }) => {
+    if (!activePiOAuth || activePiOAuth.proc.stdin.destroyed) return { ok: false };
+    try {
+      activePiOAuth.proc.stdin.write(
+        JSON.stringify({ type: 'prompt_response', promptId: String(promptId || ''), value: String(value ?? '') }) + '\n'
+      );
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  });
+
+  ipcMain.handle('pi-auth:oauth-cancel', () => {
+    cancelActivePiOAuth();
+    return { ok: true };
   });
 
   // Logout a provider credential (`pi auth logout <provider>` + fallback auth.json cleanup)
@@ -1879,11 +2585,13 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('media:generate', async (_, req: MediaGenRequest) => {
-    return runMediaGeneration(store, req, (evt) => {
+    const result = await runMediaGeneration(store, req, (evt) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('media:progress', evt);
       }
     });
+    if (result.ok) recordThreadActivity(req.threadId);
+    return result;
   });
 
   ipcMain.handle('media:cancel', (_, { threadId }: { threadId: string }) => {
@@ -2052,7 +2760,19 @@ function registerIpcHandlers(): void {
   });
 }
 
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (app.isReady()) {
+      showMainWindow();
+    }
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return;
   // Stream local generated videos & images safely to <video> / <img> with HTTP Range support
   protocol.handle('sigma-media', (request) => {
     try {
@@ -2109,19 +2829,48 @@ app.whenReady().then(async () => {
   ensureBuiltinMetaSkills(store, skillsManager);
   pluginsManager = new PluginsManager(store);
   pluginsManager.reconcileAllMcpEntries();
-  const companion = new BrowserCompanion(path.join(store.getBaseDir(), 'browser-profiles.json'));
+  const companion = new BrowserCompanion(
+    path.join(store.getBaseDir(), 'browser-profiles.json'),
+    notifyBrowserStateChanged,
+  );
   await companion.start();
-  browserControl = new BrowserControl(store, companion, async (threadId, message, detail) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return false;
-    const title = store.getThread(threadId)?.title ?? '当前会话';
-    const result = await dialog.showMessageBox(mainWindow, {
-      type: 'question', title: '浏览器操作', message, detail: title + '\n' + detail,
-      buttons: ['取消', '允许'], defaultId: 0, cancelId: 0,
-    });
-    return result.response === 1;
-  }, (panelId) => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('browser:activate-guest', panelId);
-  });
+  browserControl = new BrowserControl(
+    store,
+    companion,
+    (threadId, message, detail, signal) => {
+      if (!mainWindow || mainWindow.isDestroyed() || signal?.aborted) {
+        return Promise.resolve(false);
+      }
+      const id = 'browser-confirm-' + crypto.randomUUID();
+      return new Promise<boolean>((resolve) => {
+        let settled = false;
+        const onAbort = () => finish(false);
+        const finish = (confirmed: boolean) => {
+          if (settled) return;
+          settled = true;
+          pendingBrowserConfirmations.delete(id);
+          signal?.removeEventListener('abort', onAbort);
+          sendBrowserConfirmEvent(threadId, { type: 'extension_ui_resolved', id });
+          resolve(confirmed);
+        };
+        pendingBrowserConfirmations.set(id, { threadId, finish });
+        signal?.addEventListener('abort', onAbort, { once: true });
+        sendBrowserConfirmEvent(threadId, {
+          type: 'extension_ui_request',
+          id,
+          method: 'confirm',
+          title: message,
+          message: detail,
+        });
+      });
+    },
+    (panelId) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('browser:activate-guest', panelId);
+      }
+    },
+    notifyBrowserStateChanged,
+  );
   deskBridge = new DeskBridgeServer(store, skillsManager, memoryManager, (reason) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('store:changed', { reason });
@@ -2152,6 +2901,7 @@ app.whenReady().then(async () => {
     const threadId = payload?.threadId;
     const eventType = payload?.event?.type;
     if (typeof threadId === 'string') {
+      if (eventType === 'agent_settled') recordThreadActivity(threadId);
       if (eventType === 'agent_start' && !workspaceChangesTracker.hasActiveTurn(threadId)) {
         const thread = store.getThread(threadId);
         const project = thread && !thread.codeReview ? store.getProject(thread.projectId) : null;
@@ -2184,6 +2934,7 @@ app.whenReady().then(async () => {
   if (app.isPackaged && process.platform === 'win32' && process.arch === 'x64') {
     appUpdates = new AppUpdates(autoUpdater, {
       async show({ message, detail, buttons, type = 'info' }) {
+        showMainWindow();
         if (!mainWindow || mainWindow.isDestroyed()) return false;
         const result = await dialog.showMessageBox(mainWindow, {
           type, title: 'Sigma Desk 更新', message, detail: [detail, `当前版本 ${app.getVersion()}`].filter(Boolean).join('\n\n'),
@@ -2200,23 +2951,32 @@ app.whenReady().then(async () => {
     });
   }
   registerIpcHandlers();
+  createTray();
   createWindow();
   mainWindow?.webContents.once('did-finish-load', () => {
     void appUpdates?.check().catch(() => {});
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+    showMainWindow();
   });
 });
 
 app.on('before-quit', async () => {
+  isQuitting = true;
+  if (!gotSingleInstanceLock) return;
   if (autoLearnTimer) {
     clearInterval(autoLearnTimer);
     autoLearnTimer = null;
   }
+  if (browserStateNotifyTimer) {
+    clearTimeout(browserStateNotifyTimer);
+    browserStateNotifyTimer = null;
+  }
+  cancelPendingBrowserConfirmations();
+  cancelActivePiOAuth();
+  tray?.destroy();
+  tray = null;
   deskBridge?.stop();
   browserControl?.companion.stop();
   shutdownLocalParaformer();
@@ -2228,6 +2988,7 @@ app.on('before-quit', async () => {
 });
 
 app.on('window-all-closed', () => {
+  cancelPendingBrowserConfirmations();
   if (process.platform !== 'darwin') {
     app.quit();
   }

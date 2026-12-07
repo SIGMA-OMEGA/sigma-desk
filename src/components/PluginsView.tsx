@@ -6,11 +6,15 @@ import {
   Box,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Code2,
+  Copy,
   ExternalLink,
   FolderInput,
   FolderOpen,
   Github,
+  Globe,
   KeyRound,
   Loader2,
   PackageOpen,
@@ -620,6 +624,7 @@ export function PluginsView({
         <PluginDetails
           key={detail.id}
           item={detail}
+          catalogItem={catalog?.find((entry) => entry.id === detail.id)}
           installed={plugins.find((plugin) => plugin.id === detail.id)}
           mcpAuthorized={
             detail.mcpServer?.transport === 'http'
@@ -676,6 +681,7 @@ const envSaveFeedback: Record<EnvSaveState, string> = {
 
 function PluginDetails({
   item,
+  catalogItem,
   installed,
   mcpAuthorized = false,
   disableExtensions,
@@ -685,6 +691,7 @@ function PluginDetails({
   onNotify,
 }: {
   item: Plugin;
+  catalogItem?: PluginCatalogItem;
   installed?: InstalledPlugin;
   mcpAuthorized?: boolean;
   disableExtensions: boolean;
@@ -700,17 +707,40 @@ function PluginDetails({
   const [envSaveState, setEnvSaveState] = useState<EnvSaveState>('idle');
   const [storedMcpStatus, setStoredMcpStatus] = useState<SavePluginEnvResult['mcpSync']>();
   const [mcpAuthUrl, setMcpAuthUrl] = useState<string | null>(null);
+  const [browserLogin, setBrowserLogin] = useState<{
+    status: 'idle' | 'waiting' | 'success' | 'error';
+    userCode?: string;
+    authUrl?: string;
+    message?: string;
+  }>({ status: 'idle' });
+  const [manualEnvOpen, setManualEnvOpen] = useState<boolean | null>(null);
   const plugin = installed ?? item;
+  const authGuide = catalogItem?.authGuide ?? plugin.authGuide;
+  const connectionGuide: typeof authGuide = authGuide ?? (plugin.mcpServer?.transport === 'http' ? {
+    kind: 'mcp-oauth',
+    buttonLabel: '授权登录',
+    summary: '在浏览器中完成授权后，返回 Desk 即可使用。',
+  } : undefined);
   const savedEnv = installed?.envValues;
   const envValues = envDraft ?? savedEnv ?? {};
   const effectiveEnvState = envSaveState === 'idle' && !envDraft && savedEnv
     ? storedMcpStatus ?? 'saved'
     : envSaveState;
   const envSaveComplete = ['saved', 'synced', 'missing-required', 'disabled', 'not-applicable'].includes(effectiveEnvState);
+  const hasAllRequiredEnv = Boolean(
+    plugin.envFields?.length &&
+    plugin.envFields.every((field) => !field.required || Boolean((savedEnv?.[field.key] ?? '').trim()))
+  );
+  const envConnected = envSaveComplete && hasAllRequiredEnv && effectiveEnvState !== 'missing-required';
+  const authorizationInProgress = browserLogin.status === 'waiting' && !mcpAuthorized;
+  const connectionConfigured = Boolean(mcpAuthorized || envConnected || browserLogin.status === 'success');
   const envSaveError = effectiveEnvState === 'failed' || effectiveEnvState === 'save-failed';
   const envStatusText = envSaveFeedback[effectiveEnvState] || (envDraft ? '有未保存的更改。' : '');
   const installedId = installed?.id;
   const checkStoredStatus = envSaveState === 'idle' && !envDraft && Boolean(savedEnv && plugin.envFields?.length);
+  const showManualEnv = manualEnvOpen !== null
+    ? manualEnvOpen
+    : !authGuide || (authGuide.kind === 'web-token' && !envConnected) || envSaveError;
 
   useEffect(() => {
     if (!checkStoredStatus || !installedId) return;
@@ -727,6 +757,75 @@ function PluginDetails({
   useEffect(() => {
     setMcpAuthUrl(null);
   }, [installed?.id, installed?.envValues]);
+
+  useEffect(() => {
+    const off = window.piDesktop.onPluginBrowserLoginEvent?.((evt) => {
+      if (evt.pluginId !== plugin.id) return;
+      if (evt.type === 'device_code') {
+        setBrowserLogin({
+          status: 'waiting',
+          userCode: evt.userCode,
+          authUrl: evt.verificationUri,
+          message: '请在已打开的浏览器页面输入下方验证码并确认授权。',
+        });
+      } else if (evt.type === 'success') {
+        setBrowserLogin({ status: 'success', message: evt.message || '已完成浏览器授权登录！' });
+        setEnvDraft(null);
+        setEnvSaveState('idle');
+        setManualEnvOpen(false);
+        void onRefresh();
+        onNotify(evt.message || `已完成「${plugin.name}」浏览器登录`);
+      } else if (evt.type === 'error') {
+        setBrowserLogin({ status: 'error', message: evt.message || '浏览器登录未完成' });
+      }
+    });
+    return () => off?.();
+  }, [plugin.id, plugin.name, onRefresh, onNotify]);
+
+  async function handlePrimaryBrowserAuth() {
+    if (!installed || !connectionGuide) return;
+    await act(async () => {
+      if (connectionGuide.kind === 'mcp-oauth' && plugin.mcpServer?.transport === 'http') {
+        setMcpAuthUrl(null);
+        const res = await window.piDesktop.authPluginMcp(plugin.mcpServer.serverKey);
+        if (res?.authUrl) setMcpAuthUrl(res.authUrl);
+        setBrowserLogin({
+          status: 'waiting',
+          authUrl: res?.authUrl,
+          message: `已在浏览器中打开「${plugin.name}」官方授权页，点击同意后将自动同步。`,
+        });
+        onNotify(`已打开浏览器进行「${plugin.name}」授权登录，完成后自动生效`);
+        return;
+      }
+      setBrowserLogin({ status: 'waiting', message: '正在唤起浏览器授权…' });
+      const res = await window.piDesktop.browserLoginPlugin(plugin.id);
+      if (res.mode === 'error') {
+        const msg = res.error || '浏览器登录失败';
+        setBrowserLogin({ status: 'error', message: msg });
+        setError(msg);
+        return;
+      }
+      if (res.saved) {
+        setBrowserLogin({ status: 'success', message: res.message || '已自动完成登录并保存配置！' });
+        setEnvDraft(null);
+        setEnvSaveState('idle');
+        setManualEnvOpen(false);
+        await onRefresh();
+        onNotify(res.message || `已完成「${plugin.name}」登录`);
+        return;
+      }
+      setBrowserLogin({
+        status: 'waiting',
+        userCode: res.userCode,
+        authUrl: res.authUrl,
+        message: res.message,
+      });
+      if (res.mode === 'web-prefilled' && plugin.envFields?.length) {
+        setManualEnvOpen(true);
+      }
+      if (res.message) onNotify(res.message);
+    });
+  }
 
   async function act(action: () => Promise<void>) {
     if (busy) return;
@@ -871,7 +970,9 @@ function PluginDetails({
                   void act(async () => {
                     const inst = await window.piDesktop.installLibraryPlugin(item.id);
                     await onInstall(inst);
-                    if (!inst.envFields?.length) onClose();
+                    if (!inst.envFields?.length && inst.mcpServer?.transport !== 'http' && !catalogItem?.authGuide) {
+                      onClose();
+                    }
                   })
                 }
               >
@@ -898,7 +999,7 @@ function PluginDetails({
           </div>
         </div>
 
-        {plugin.authHint && (
+        {plugin.authHint && (!installed || !connectionGuide) && (
           <div
             className="ext-auth-hint"
             style={
@@ -921,15 +1022,11 @@ function PluginDetails({
         )}
 
         {installed && (
-          <div className="ext-control-card">
+          <div className="ext-plugin-enable">
             <div className="ext-control-row">
               <div>
                 <strong>启用插件</strong>
-                <small>
-                  {installed.enabled
-                    ? '已启用配套技能；MCP 服务仍需完成所需配置或授权'
-                    : '停用后将暂停加载此插件的技能与 MCP 服务'}
-                </small>
+                <small>控制插件技能与 MCP 服务的加载。</small>
               </div>
               <button
                 type="button"
@@ -952,55 +1049,174 @@ function PluginDetails({
           </div>
         )}
 
-        {installed && plugin.envFields && plugin.envFields.length > 0 && (
-          <section>
-            <h3>
-              <KeyRound size={14} />
-              连接凭证与环境变量
-            </h3>
-            <div className="ext-env-box">
-              {plugin.envFields.map((field) => (
-                <label key={field.key} className="ext-env-field">
-                  <span>
-                    {field.label} <code>{field.key}</code>
-                  </span>
-                  <input
-                    type={field.secret ? 'password' : 'text'}
-                    value={envValues[field.key] ?? ''}
-                    placeholder={field.placeholder ?? ''}
-                    disabled={busy}
-                    onChange={(e) => {
-                      const next = { ...envValues, [field.key]: e.target.value };
-                      const unchanged = plugin.envFields?.every(({ key }) => (next[key] ?? '') === (savedEnv?.[key] ?? ''));
-                      setEnvDraft(unchanged ? null : next);
-                      setEnvSaveState('idle');
-                    }}
-                  />
-                </label>
-              ))}
-              <div className="ext-env-actions">
-                <span
-                  className={`ext-env-status ${envSaveError ? 'error' : envSaveComplete ? 'success' : ''}`}
-                  role={envSaveError ? 'alert' : 'status'}
-                >
-                  {envStatusText}
-                </span>
+        {installed && connectionGuide && (
+          <section className="ext-connection" aria-label="账号连接">
+            <div className="ext-connection-head">
+              <h3><Globe size={14} aria-hidden="true" />账号连接</h3>
+              <span className="ext-connection-status" data-ready={connectionConfigured && !authorizationInProgress} role="status">
+                {authorizationInProgress ? '待完成'
+                  : mcpAuthorized || browserLogin.status === 'success' ? '已授权'
+                  : envConnected ? '凭证已保存' : '未配置'}
+              </span>
+            </div>
+            {(!connectionConfigured || authorizationInProgress) && (
+              <p className="ext-connection-copy">{connectionGuide.summary}</p>
+            )}
+            <div className="ext-connection-actions">
+              <button
+                type="button"
+                className={`extensions-button compact ${connectionConfigured ? '' : 'primary'}`}
+                disabled={busy}
+                onClick={() => void handlePrimaryBrowserAuth()}
+              >
+                {busy ? (
+                  <Loader2 size={13} className="extensions-spin" />
+                ) : connectionConfigured && connectionGuide.kind !== 'web-token' ? (
+                  <RefreshCw size={12.5} />
+                ) : (
+                  <ExternalLink size={13} />
+                )}
+                {busy
+                  ? '正在跳转…'
+                  : connectionConfigured && connectionGuide.kind !== 'web-token'
+                    ? '重新授权'
+                    : connectionGuide.buttonLabel}
+              </button>
+              {connectionGuide.fallbackUrlLabel && connectionGuide.actionUrl && connectionGuide.kind !== 'web-token' && (
                 <button
                   type="button"
-                  className={`extensions-button compact ${envSaveComplete ? 'saved' : 'primary'}`}
-                  disabled={busy || envSaveComplete}
-                  onClick={saveEnv}
+                  className="extensions-button compact ext-connection-secondary"
+                  disabled={busy}
+                  onClick={() => {
+                    void window.piDesktop.openExternalUrl(connectionGuide.actionUrl!);
+                    if (plugin.envFields?.length) setManualEnvOpen(true);
+                  }}
                 >
-                  {effectiveEnvState === 'saving' ? (
-                    <><Loader2 size={14} className="extensions-spin" aria-hidden="true" /> 保存中…</>
-                  ) : envSaveComplete ? (
-                    <><Check size={14} aria-hidden="true" /> 已保存</>
-                  ) : effectiveEnvState === 'failed' ? '重试同步 MCP'
-                    : effectiveEnvState === 'save-failed' ? '重试保存'
-                    : plugin.mcpServer ? '保存凭证并同步 MCP' : '保存凭证'}
+                  <ExternalLink size={12} />
+                  {connectionGuide.fallbackUrlLabel}
                 </button>
-              </div>
+              )}
             </div>
+
+            {browserLogin.userCode && (
+              <div className="ext-device-code">
+                <div>
+                  <div className="ext-device-label">在浏览器中输入验证码</div>
+                  <code>
+                    {browserLogin.userCode}
+                  </code>
+                </div>
+                <div className="ext-connection-actions">
+                  <button
+                    type="button"
+                    className="extensions-button compact"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(browserLogin.userCode!)
+                        .then(() => onNotify('已复制验证码'))
+                        .catch(() => onNotify('可选中验证码手动复制'));
+                    }}
+                  >
+                    <Copy size={12} />
+                    复制验证码
+                  </button>
+                  {browserLogin.authUrl && (
+                    <button
+                      type="button"
+                      className="extensions-button compact primary"
+                      onClick={() => void window.piDesktop.openExternalUrl(browserLogin.authUrl!)}
+                    >
+                      <ExternalLink size={12} />
+                      打开网页
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {browserLogin.message && (!mcpAuthorized || browserLogin.status === 'error') && (
+              <div className="ext-connection-feedback" data-status={browserLogin.status} role={browserLogin.status === 'error' ? 'alert' : 'status'}>
+                <span>{browserLogin.message}</span>
+                {(browserLogin.authUrl || mcpAuthUrl) && !browserLogin.userCode && browserLogin.status === 'waiting' && (
+                  <button
+                    type="button"
+                    className="extensions-button compact"
+                    onClick={() => void window.piDesktop.openExternalUrl((browserLogin.authUrl || mcpAuthUrl)!)}
+                  >
+                    <ExternalLink size={12} />
+                    重新打开授权页
+                  </button>
+                )}
+              </div>
+            )}
+
+            {connectionGuide.steps && connectionGuide.steps.length > 0 && !connectionConfigured && (
+              <ol className="ext-connection-steps">
+                {connectionGuide.steps.map((step, i) => (
+                  <li key={i}>{step}</li>
+                ))}
+              </ol>
+            )}
+          </section>
+        )}
+
+        {installed && plugin.envFields && plugin.envFields.length > 0 && (
+          <section className="ext-credential-section">
+            {authGuide ? (
+              <button type="button" className="ext-credential-toggle" aria-expanded={showManualEnv}
+                onClick={() => setManualEnvOpen(!showManualEnv)}>
+                <span><KeyRound size={14} aria-hidden="true" />高级凭证</span>
+                <span>手动填写或更换
+                  {showManualEnv ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                </span>
+              </button>
+            ) : (
+              <h3><KeyRound size={14} aria-hidden="true" />连接凭证与环境变量</h3>
+            )}
+            {showManualEnv && (
+              <div className="ext-env-box">
+                {plugin.envFields.map((field) => (
+                  <label key={field.key} className="ext-env-field">
+                    <span>
+                      {field.label} <code>{field.key}</code>
+                    </span>
+                    <input
+                      type={field.secret ? 'password' : 'text'}
+                      value={envValues[field.key] ?? ''}
+                      placeholder={field.placeholder ?? ''}
+                      disabled={busy}
+                      onChange={(e) => {
+                        const next = { ...envValues, [field.key]: e.target.value };
+                        const unchanged = plugin.envFields?.every(({ key }) => (next[key] ?? '') === (savedEnv?.[key] ?? ''));
+                        setEnvDraft(unchanged ? null : next);
+                        setEnvSaveState('idle');
+                      }}
+                    />
+                  </label>
+                ))}
+                <div className="ext-env-actions">
+                  <span
+                    className={`ext-env-status ${envSaveError ? 'error' : envSaveComplete ? 'success' : ''}`}
+                    role={envSaveError ? 'alert' : 'status'}
+                  >
+                    {envStatusText}
+                  </span>
+                  <button
+                    type="button"
+                    className={`extensions-button compact ${envSaveComplete ? 'saved' : 'primary'}`}
+                    disabled={busy || envSaveComplete}
+                    onClick={saveEnv}
+                  >
+                    {effectiveEnvState === 'saving' ? (
+                      <><Loader2 size={14} className="extensions-spin" aria-hidden="true" /> 保存中…</>
+                    ) : envSaveComplete ? (
+                      <><Check size={14} aria-hidden="true" /> 已保存</>
+                    ) : effectiveEnvState === 'failed' ? '重试同步 MCP'
+                      : effectiveEnvState === 'save-failed' ? '重试保存'
+                      : plugin.mcpServer ? '保存凭证并同步 MCP' : '保存凭证'}
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
         )}
 
@@ -1008,9 +1224,9 @@ function PluginDetails({
           <section>
             <h3>
               <Plug size={14} />
-              关联 MCP 服务（自动写入 mcp.json）
+              关联 MCP 服务
             </h3>
-            <div className="extensions-resource-list">
+            <div className="extensions-resource-list ext-mcp-resources">
               <div className="extensions-setting-row" style={{ padding: '9px 11px' }}>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -1038,7 +1254,7 @@ function PluginDetails({
                       : `本地命令：${plugin.mcpServer.command} ${(plugin.mcpServer.args ?? []).join(' ')}`}
                   </p>
                 </div>
-                {installed && plugin.mcpServer.transport === 'http' && (
+                {installed && plugin.mcpServer.transport === 'http' && connectionGuide?.kind !== 'mcp-oauth' && (
                   <button
                     type="button"
                     className={`extensions-button compact ${mcpAuthorized ? '' : 'primary'}`}
@@ -1057,7 +1273,7 @@ function PluginDetails({
                   </button>
                 )}
               </div>
-              {mcpAuthUrl && (
+              {mcpAuthUrl && connectionGuide?.kind !== 'mcp-oauth' && (
                 <div style={{ padding: '6px 11px 9px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <span className="extensions-secondary" style={{ fontSize: 12 }}>
                     若浏览器未自动弹出，可手动打开授权页：

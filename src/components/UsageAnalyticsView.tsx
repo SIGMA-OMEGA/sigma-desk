@@ -15,6 +15,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { CliProviderIcon } from './CliProviderIcons';
+import { convertBucketCost, formatMoney, resolveUsageDisplay } from '../usage-display';
 import { isImagePriceOverride, isModelPriceOverride } from '../../electron/usage-rate-rules';
 import type {
   AppSettings,
@@ -53,26 +54,27 @@ function formatCompactTokens(n: number): string {
   return n.toLocaleString();
 }
 
-function formatMoney(amount: number, currency: PricingCurrency): string {
-  const sym = currency === 'CNY' ? '¥' : '$';
-  if (!amount || amount <= 0) return `${sym}0.00`;
-  if (amount < 0.0001) return `<${sym}0.0001`;
-  if (amount < 0.01) return `${sym}${amount.toFixed(4)}`;
-  if (amount < 1) return `${sym}${amount.toFixed(3)}`;
-  return `${sym}${amount.toFixed(2)}`;
+function UsageMetric({ label, value, children }: {
+  label: string;
+  value: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="usage-metric">
+      <div className="usage-metric-label">{label}</div>
+      <div className="usage-metric-value">{value}</div>
+      <dl className="usage-metric-details">{children}</dl>
+    </div>
+  );
 }
 
-function convertBucketCost(
-  costUsd: number,
-  costCny: number,
-  displayCurrency: PricingCurrency,
-  usdToCnyRate: number
-): number {
-  const rate = usdToCnyRate > 0 ? usdToCnyRate : 7.25;
-  if (displayCurrency === 'CNY') {
-    return costCny + costUsd * rate;
-  }
-  return costUsd + costCny / rate;
+function UsageMetricDetail({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="usage-metric-detail">
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+    </div>
+  );
 }
 
 function guessDefaultCurrency(provider: string, model: string): PricingCurrency {
@@ -128,6 +130,12 @@ function formatResetCountdown(resetsAt?: number): string {
 const cachedReportsByRange: Partial<Record<UsageTimeRange, UsageAnalyticsReport>> = {};
 let cachedCliQuotasList: CliQuotaItem[] | null = null;
 
+interface RefreshFeedback {
+  tone: 'success' | 'warning' | 'error';
+  text: string;
+  detail?: string;
+}
+
 export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
   projects,
   threads,
@@ -140,12 +148,17 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
   const activeRange = useRef(range);
   activeRange.current = range;
   const reportRequest = useRef(0);
+  const quotasRequest = useRef(0);
+  const hasFetchedQuotasOnMount = useRef(false);
   const [report, setReport] = useState<UsageAnalyticsReport | null>(
     () => cachedReportsByRange.all ?? null
   );
   const [cliQuotas, setCliQuotas] = useState<CliQuotaItem[]>(() => cachedCliQuotasList ?? []);
   const [loading, setLoading] = useState(() => !cachedReportsByRange.all);
-  const [refreshSpinCount, setRefreshSpinCount] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [quotasRefreshing, setQuotasRefreshing] = useState(false);
+  const [refreshFeedback, setRefreshFeedback] = useState<RefreshFeedback | null>(null);
+  const [, setNowTick] = useState(() => Date.now());
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [expandedModels, setExpandedModels] = useState<Record<string, boolean>>({});
   const [updatingPrices, setUpdatingPrices] = useState(false);
@@ -169,11 +182,29 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
   const [editingRate, setEditingRate] = useState(false);
   const [rateDraft, setRateDraft] = useState('');
 
-  const displayCurrency: PricingCurrency = settings.usageDisplayCurrency ?? 'CNY';
-  const usdToCnyRate =
-    Number(settings.usdToCnyRate) > 0 ? Number(settings.usdToCnyRate) : 7.25;
+  const { displayCurrency, usdToCnyRate } = resolveUsageDisplay(settings);
 
-  const loadReport = async (targetRange: UsageTimeRange = range) => {
+  const fetchQuotas = async (forceRefresh = false): Promise<CliQuotaItem[] | null> => {
+    const reqId = ++quotasRequest.current;
+    setQuotasRefreshing(true);
+    try {
+      const quotas = await window.piDesktop?.getCliQuotas(forceRefresh);
+      if (reqId !== quotasRequest.current) return null;
+      if (Array.isArray(quotas)) {
+        cachedCliQuotasList = quotas;
+        setCliQuotas(quotas);
+        return quotas;
+      }
+      return null;
+    } finally {
+      if (reqId === quotasRequest.current) setQuotasRefreshing(false);
+    }
+  };
+
+  const loadReport = async (
+    targetRange: UsageTimeRange = range,
+    options?: { forceRefresh?: boolean; includeQuotas?: boolean }
+  ) => {
     const request = ++reportRequest.current;
     const cached = cachedReportsByRange[targetRange];
     if (cached) {
@@ -182,18 +213,14 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
     } else {
       setLoading(true);
     }
-    // Fetch CLI quotas independently so slow external CLI quota checks never block the analytics cards
-    window.piDesktop
-      ?.getCliQuotas()
-      .then((quotas) => {
-        if (Array.isArray(quotas)) {
-          cachedCliQuotasList = quotas;
-          setCliQuotas(quotas);
-        }
-      })
-      .catch(() => {});
+    if (options?.includeQuotas) {
+      void fetchQuotas(Boolean(options.forceRefresh)).catch(() => {});
+    }
     try {
-      const res = await window.piDesktop?.getUsageAnalytics(targetRange);
+      const res = await window.piDesktop?.getUsageAnalytics(
+        targetRange,
+        Boolean(options?.forceRefresh)
+      );
       if (request !== reportRequest.current) return;
       if (res) {
         cachedReportsByRange[targetRange] = res;
@@ -204,9 +231,101 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
     }
   };
 
+  const handleManualRefresh = async () => {
+    if (refreshing) return;
+    const targetRange = activeRange.current;
+    const startedAt = Date.now();
+    setRefreshing(true);
+    setRefreshFeedback(null);
+
+    const reportReq = ++reportRequest.current;
+    const [reportRes, quotasRes] = await Promise.allSettled([
+      window.piDesktop?.getUsageAnalytics(targetRange, true),
+      fetchQuotas(true),
+    ]);
+
+    const elapsed = Date.now() - startedAt;
+    if (elapsed < 420) {
+      await new Promise((resolve) => setTimeout(resolve, 420 - elapsed));
+    }
+
+    let reportOk = false;
+    if (reportRes.status === 'fulfilled' && reportRes.value) {
+      if (reportReq === reportRequest.current) {
+        cachedReportsByRange[targetRange] = reportRes.value;
+        setReport(reportRes.value);
+      }
+      reportOk = true;
+    }
+
+    const quotas = quotasRes.status === 'fulfilled' ? quotasRes.value : null;
+    const timeStr = new Date().toLocaleTimeString('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+
+    const codexQuota = quotas?.find(
+      (q) => q.presetId === 'codex' || q.engineId === 'codex'
+    );
+
+    if (reportRes.status === 'rejected' && quotasRes.status === 'rejected') {
+      setRefreshFeedback({
+        tone: 'error',
+        text: '刷新失败',
+        detail: '未能读取统计数据与 CLI 配额',
+      });
+    } else if (codexQuota?.syncError) {
+      setRefreshFeedback({
+        tone: 'warning',
+        text: '部分同步',
+        detail: `${reportOk ? '已更新本地统计；' : ''}Codex 实时配额未更新（${codexQuota.syncError}）`,
+      });
+    } else if (codexQuota?.status === 'available' && codexQuota.sourceLabel === '实时 RPC 查询') {
+      setRefreshFeedback({
+        tone: 'success',
+        text: '已更新',
+        detail: `已更新本地统计与 Codex 实时配额（${timeStr}）`,
+      });
+    } else if (reportOk) {
+      setRefreshFeedback({
+        tone: 'success',
+        text: '已更新',
+        detail: `已刷新本地统计与配额（${timeStr}）`,
+      });
+    } else {
+      setRefreshFeedback({
+        tone: 'warning',
+        text: '部分完成',
+        detail: `刷新部分完成（${timeStr}）`,
+      });
+    }
+
+    setNowTick(Date.now());
+    setLoading(false);
+    setRefreshing(false);
+  };
+
+  // A settled turn updates the thread snapshot. Refresh the local report even
+  // if this page stayed open, without probing provider quotas again.
+  const latestThreadActivity = threads.reduce((latest, thread) => Math.max(latest, thread.updatedAt), 0);
   useEffect(() => {
-    loadReport(range);
-  }, [range]);
+    const shouldFetchQuotas = !hasFetchedQuotasOnMount.current;
+    hasFetchedQuotasOnMount.current = true;
+    void loadReport(range, { includeQuotas: shouldFetchQuotas }).catch(() => {});
+  }, [range, latestThreadActivity]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!refreshFeedback) return;
+    const duration = refreshFeedback.tone === 'success' ? 1800 : 3600;
+    const timer = window.setTimeout(() => setRefreshFeedback(null), duration);
+    return () => window.clearTimeout(timer);
+  }, [refreshFeedback]);
 
   const updatePrices = async () => {
     setUpdatingPrices(true);
@@ -419,10 +538,11 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
   const totalModelItemsCount = (report?.byModel.length ?? 0) + imageRows.length;
   const maxModelTokens = Math.max(1, ...(report?.byModel.map((m) => m.totalTokens) ?? [1]));
   const maxProjectTokens = Math.max(1, ...(report?.byProject.map((p) => p.totalTokens) ?? [1]));
-  const cacheHitRate =
-    totals && totals.input + totals.cacheRead > 0
-      ? Math.round((totals.cacheRead / (totals.input + totals.cacheRead)) * 100)
-      : 0;
+  const totalCostUsd = (totals?.costUsd ?? 0) + imageCosts.usd;
+  const totalCostCny = (totals?.costCny ?? 0) + imageCosts.cny;
+  const cacheTokens = (totals?.cacheRead ?? 0) + (totals?.cacheWrite ?? 0);
+  const attributedTokens = providerGroups.reduce((sum, group) => sum + group.tokens, 0);
+  const hasUnattributedTokens = (totals?.totalTokens ?? 0) > attributedTokens;
 
   return (
     <>
@@ -461,21 +581,35 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
           </div>
           <button
             type="button"
-            className="icon-btn-sm"
-            onClick={() => {
-              setRefreshSpinCount((c) => c + 1);
-              loadReport(range);
-            }}
-            disabled={loading}
-            title="刷新统计"
+            className={`usage-refresh-btn ${
+              refreshing
+                ? 'is-refreshing'
+                : refreshFeedback
+                  ? `tone-${refreshFeedback.tone}`
+                  : ''
+            }`}
+            onClick={() => void handleManualRefresh()}
+            disabled={refreshing}
+            aria-busy={refreshing}
+            title={
+              refreshFeedback?.detail ||
+              '重新统计本地会话并实时查询 CLI 剩余配额'
+            }
           >
-            <RefreshCw
-              size={14}
-              style={{
-                transform: `rotate(${refreshSpinCount * 360}deg)`,
-                transition: 'transform 0.65s cubic-bezier(0.16, 1, 0.3, 1)',
-              }}
-            />
+            {refreshing ? (
+              <RefreshCw size={13} className="spin" />
+            ) : refreshFeedback?.tone === 'success' ? (
+              <Check size={13} strokeWidth={2.2} className="usage-refresh-check" />
+            ) : (
+              <RefreshCw size={13} />
+            )}
+            <span>
+              {refreshing
+                ? '刷新中…'
+                : refreshFeedback
+                  ? refreshFeedback.text
+                  : '刷新'}
+            </span>
           </button>
         </div>
       </div>
@@ -483,7 +617,18 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
       {/* CLI Remaining Quota & Rate-Limit Panel */}
       {cliQuotas.length > 0 && (
         <div className="codex-settings-section" style={{ marginTop: 18 }}>
-          <div className="codex-settings-section-title">CLI 剩余额度与配额窗口</div>
+          <div
+            className="codex-settings-section-title"
+            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+          >
+            <span>CLI 剩余额度与配额窗口</span>
+            {quotasRefreshing && (
+              <span className="usage-quota-syncing-hint">
+                <RefreshCw size={11.5} className="spin" />
+                <span>同步实时配额中…</span>
+              </span>
+            )}
+          </div>
           <div className="usage-quota-grid">
             {cliQuotas.map((item) => (
               <div key={item.engineId} className="usage-quota-card">
@@ -494,11 +639,13 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                     {item.planLabel && <span className="usage-quota-pill">{item.planLabel}</span>}
                   </div>
                   <span className="usage-quota-source">
-                    {item.status === 'available'
-                      ? `${item.sourceLabel || '实时配额'}${item.updatedAt ? ` · ${formatRelativeTime(item.updatedAt)}` : ''}`
-                      : item.status === 'waiting'
-                        ? '待同步'
-                        : '仅本地统计'}
+                    {quotasRefreshing && (item.presetId === 'codex' || item.engineId === 'codex')
+                      ? '查询实时配额中…'
+                      : item.status === 'available'
+                        ? `${item.sourceLabel || '实时配额'}${item.updatedAt ? ` · ${formatRelativeTime(item.updatedAt)}` : ''}`
+                        : item.status === 'waiting'
+                          ? '待同步'
+                          : '仅本地统计'}
                   </span>
                 </div>
 
@@ -533,6 +680,19 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                     {item.creditsLabel && (
                       <div className="usage-quota-credits">{item.creditsLabel}</div>
                     )}
+                    {item.syncError && (
+                      <div className="usage-quota-sync-warn">
+                        <span>实时同步失败，当前展示{item.sourceLabel || '缓存'}</span>
+                        <button
+                          type="button"
+                          className="usage-quota-retry-link"
+                          disabled={refreshing}
+                          onClick={() => void handleManualRefresh()}
+                        >
+                          重试
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="usage-quota-note">{item.note}</div>
@@ -543,51 +703,28 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
         </div>
       )}
 
-      {/* Summary KPI Grid */}
-      <div className="usage-kpi-grid">
-        <div className="usage-kpi-card">
-          <div className="usage-kpi-label">总 Token 用量</div>
-          <div className="usage-kpi-value">
-            {formatCompactTokens(totals?.totalTokens ?? 0)}
-          </div>
-          <div className="usage-kpi-sub">
-            输入 {formatCompactTokens(totals?.input ?? 0)} · 输出{' '}
-            {formatCompactTokens(totals?.output ?? 0)}
-            {(totals?.cacheRead ?? 0) > 0 ? ` · 缓存 ${formatCompactTokens(totals!.cacheRead)}` : ''}
-          </div>
-        </div>
+      <section className="codex-settings-section usage-overview" aria-labelledby="usage-overview-title">
+        <h2 id="usage-overview-title" className="codex-settings-section-title" style={{ margin: 0 }}>
+          用量总览
+        </h2>
+        <div className="usage-overview-grid">
+          <UsageMetric label="总 Token 用量" value={formatCompactTokens(totals?.totalTokens ?? 0)}>
+            <UsageMetricDetail label="输入">{formatCompactTokens(totals?.input ?? 0)}</UsageMetricDetail>
+            <UsageMetricDetail label="输出">{formatCompactTokens(totals?.output ?? 0)}</UsageMetricDetail>
+            <UsageMetricDetail label="缓存读写">{formatCompactTokens(cacheTokens)}</UsageMetricDetail>
+          </UsageMetric>
 
-        <div className="usage-kpi-card">
-          <div className="usage-kpi-label">
-            预估总费用（{displayCurrency === 'CNY' ? '人民币折算' : '美元折算'}）
-          </div>
-          <div className="usage-kpi-value">
-            {formatMoney(
-              convertBucketCost(
-                (totals?.costUsd ?? 0) + imageCosts.usd,
-                (totals?.costCny ?? 0) + imageCosts.cny,
-                displayCurrency,
-                usdToCnyRate
-              ),
-              displayCurrency
-            )}
-          </div>
-          <div className="usage-kpi-sub usage-kpi-sub-row">
-            {(totals?.costCny ?? 0) > 0 && (totals?.costUsd ?? 0) > 0 ? (
-              <span>
-                含 {formatMoney(totals!.costCny, 'CNY')} + {formatMoney(totals!.costUsd, 'USD')}
-              </span>
-            ) : cacheHitRate > 0 ? (
-              <span>缓存命中率 {cacheHitRate}%</span>
-            ) : (
-              <span>按各模型结算币种折算</span>
-            )}
-            <span style={{ opacity: 0.5 }}>·</span>
-            {editingRate ? (
-              <span className="usage-rate-inline">
-                1$=
+          <UsageMetric
+            label="预估总费用"
+            value={formatMoney(convertBucketCost(totalCostUsd, totalCostCny, displayCurrency, usdToCnyRate), displayCurrency)}
+          >
+            {totalCostCny > 0 && <UsageMetricDetail label="人民币原额">{formatMoney(totalCostCny, 'CNY')}</UsageMetricDetail>}
+            {totalCostUsd > 0 && <UsageMetricDetail label="美元原额">{formatMoney(totalCostUsd, 'USD')}</UsageMetricDetail>}
+            <UsageMetricDetail label="参考汇率">
+              {editingRate ? (
                 <input
                   autoFocus
+                  aria-label="美元兑人民币参考汇率"
                   type="number"
                   step="0.01"
                   min="0.1"
@@ -596,45 +733,42 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                   onChange={(e) => setRateDraft(e.target.value)}
                   onBlur={handleSaveExchangeRate}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleSaveExchangeRate();
+                    if (e.key === 'Enter') e.currentTarget.blur();
                     if (e.key === 'Escape') setEditingRate(false);
                   }}
                 />
-                ¥
-              </span>
-            ) : (
-              <button
-                type="button"
-                className="usage-rate-trigger"
-                onClick={() => {
-                  setRateDraft(String(usdToCnyRate));
-                  setEditingRate(true);
-                }}
-                title="点击修改参考汇率（USD → CNY）"
-              >
-                汇率 {usdToCnyRate}
-              </button>
-            )}
-          </div>
-        </div>
+              ) : (
+                <button
+                  type="button"
+                  className="usage-rate-trigger"
+                  onClick={() => {
+                    setRateDraft(String(usdToCnyRate));
+                    setEditingRate(true);
+                  }}
+                  title="修改参考汇率（USD → CNY）"
+                  aria-label={`修改美元兑人民币参考汇率，当前为 ${usdToCnyRate}`}
+                >
+                  {usdToCnyRate}
+                  <Pencil size={11} aria-hidden="true" />
+                </button>
+              )}
+            </UsageMetricDetail>
+          </UsageMetric>
 
-        <div className="usage-kpi-card">
-          <div className="usage-kpi-label">对话与调用</div>
-          <div className="usage-kpi-value">{totals?.turns ?? 0} 次回复</div>
-          <div className="usage-kpi-sub">
-            {totals?.activeThreadCount ?? 0} / {threads.length} 活跃会话 · {totals?.toolCalls ?? 0}{' '}
-            次工具调用
-          </div>
-        </div>
+          <UsageMetric label="模型回复" value={(totals?.turns ?? 0).toLocaleString()}>
+            <UsageMetricDetail label="活跃会话">
+              {(totals?.activeThreadCount ?? 0).toLocaleString()} / {threads.length.toLocaleString()}
+            </UsageMetricDetail>
+            <UsageMetricDetail label="工具调用">{(totals?.toolCalls ?? 0).toLocaleString()}</UsageMetricDetail>
+          </UsageMetric>
 
-        <div className="usage-kpi-card">
-          <div className="usage-kpi-label">模型与项目</div>
-          <div className="usage-kpi-value">{totals?.modelCount ?? 0} 个模型</div>
-          <div className="usage-kpi-sub">
-            覆盖 {totals?.activeProjectCount ?? 0} / {projects.length} 个项目
-          </div>
+          <UsageMetric label="模型数量" value={(totals?.modelCount ?? 0).toLocaleString()}>
+            <UsageMetricDetail label="活跃项目">
+              {(totals?.activeProjectCount ?? 0).toLocaleString()} / {projects.length.toLocaleString()}
+            </UsageMetricDetail>
+          </UsageMetric>
         </div>
-      </div>
+      </section>
 
       {/* Section 1: Per-Provider Category Breakdown (Chat Tokens + Image Generation Unified) */}
       <div className="codex-settings-section">
@@ -642,7 +776,9 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
           className="codex-settings-section-title"
           style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
         >
-          <span>按提供商与模型统计</span>
+          <span title={hasUnattributedTokens ? '这里只展示可归属到模型的用量，未归属的记录仍计入总览。' : undefined}>
+            按提供商与模型统计
+          </span>
           <div className="usage-pricing-actions">
             <span>
               共 {providerGroups.length} 个分类 · {totalModelItemsCount} 个模型
@@ -651,7 +787,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
             <button
               type="button"
               className="btn"
-              disabled={updatingPrices || loading || totalModelItemsCount === 0}
+              disabled={updatingPrices || loading || refreshing || totalModelItemsCount === 0}
               onClick={() => void updatePrices()}
               title="使用设置中的默认 CLI 查询对话模型（含分段阶梯价）与图片模型的官网单价"
             >

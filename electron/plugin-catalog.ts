@@ -17,7 +17,17 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: 'Google Workspace',
       description: '读取、起草与编辑 Google 文档，支持结构化整理与协作批注。',
       docsUrl: 'https://developers.google.com/workspace/docs/api',
-      authHint: '需配置 Google Workspace OAuth 凭证后启用',
+      authHint: '需连接 Google Workspace OAuth 凭证后启用',
+      authGuide: {
+        kind: 'web-token',
+        buttonLabel: '前往 Google Cloud 获取凭证',
+        actionUrl: 'https://console.cloud.google.com/apis/credentials',
+        summary: '前往 Google Cloud 凭证页下载桌面应用 OAuth JSON 文件，并在下方填入文件路径（首次调用自动跳浏览器授权）。',
+        steps: [
+          '点击上方按钮打开 Google Cloud 凭证页面，下载桌面端 OAuth JSON 文件',
+          '将本地 JSON 文件路径粘贴到下方并保存即可',
+        ],
+      },
       mcpServer: {
         serverKey: 'google-docs',
         transport: 'stdio',
@@ -52,7 +62,13 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: 'Google Workspace',
       description: '读取、写入与格式化 Google 表格，支持公式核对与汇总分析。',
       docsUrl: 'https://developers.google.com/workspace/sheets/api',
-      authHint: '需配置 Google OAuth 或服务账号凭证',
+      authHint: '需连接 Google OAuth 或服务账号凭证',
+      authGuide: {
+        kind: 'web-token',
+        buttonLabel: '前往 Google Cloud 获取凭证',
+        actionUrl: 'https://console.cloud.google.com/apis/credentials',
+        summary: '前往 Google Cloud 凭证页下载 OAuth JSON 文件，将本地文件路径填入下方保存即可。',
+      },
       mcpServer: {
         serverKey: 'google-sheets',
         transport: 'stdio',
@@ -87,7 +103,13 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: 'Google Workspace',
       description: '读取、编辑与导出 Google 幻灯片，快速整理演示文稿结构。',
       docsUrl: 'https://developers.google.com/workspace/slides/api',
-      authHint: '需配置 Google Workspace OAuth 凭证',
+      authHint: '需连接 Google Workspace OAuth 凭证',
+      authGuide: {
+        kind: 'web-token',
+        buttonLabel: '前往 Google Cloud 获取凭证',
+        actionUrl: 'https://console.cloud.google.com/apis/credentials',
+        summary: '前往 Google Cloud 凭证页下载 OAuth JSON 文件，将本地文件路径填入下方保存即可。',
+      },
       mcpServer: {
         serverKey: 'google-slides',
         transport: 'stdio',
@@ -122,7 +144,13 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: 'Google Workspace',
       description: '搜索、读取、上传与整理 Google 云端硬盘中的文档与资料。',
       docsUrl: 'https://developers.google.com/workspace/drive/api',
-      authHint: '需配置 Google OAuth 凭证文件',
+      authHint: '需连接 Google OAuth 凭证文件',
+      authGuide: {
+        kind: 'web-token',
+        buttonLabel: '前往 Google Cloud 获取凭证',
+        actionUrl: 'https://console.cloud.google.com/apis/credentials',
+        summary: '前往 Google Cloud 凭证页下载 OAuth JSON 文件，将本地文件路径填入下方保存即可。',
+      },
       mcpServer: {
         serverKey: 'google-drive',
         transport: 'stdio',
@@ -157,7 +185,13 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: 'Google Workspace',
       description: '查看空闲时段、安排会议日程并管理 Google 日历提醒。',
       docsUrl: 'https://developers.google.com/workspace/calendar/api',
-      authHint: '需配置 Google Calendar OAuth 凭证',
+      authHint: '需连接 Google Calendar OAuth 凭证',
+      authGuide: {
+        kind: 'web-token',
+        buttonLabel: '前往 Google Cloud 获取凭证',
+        actionUrl: 'https://console.cloud.google.com/apis/credentials',
+        summary: '前往 Google Cloud 凭证页下载 OAuth JSON 文件，将本地文件路径填入下方保存即可。',
+      },
       mcpServer: {
         serverKey: 'google-calendar',
         transport: 'stdio',
@@ -192,7 +226,19 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: 'Google Workspace',
       description: '检索、阅读、归纳往来邮件并起草 Gmail 回复草稿。',
       docsUrl: 'https://developers.google.com/workspace/gmail/api',
-      authHint: '需配置 Gmail OAuth 凭证',
+      authHint: '支持导入 Google OAuth JSON 后一键在浏览器授权 Gmail',
+      authGuide: {
+        kind: 'cli-browser',
+        cliLoginId: 'gmail-oauth',
+        buttonLabel: '在浏览器中授权 Gmail',
+        actionUrl: 'https://console.cloud.google.com/apis/credentials',
+        fallbackUrlLabel: '前往 Google Cloud 下载凭证',
+        summary: 'Google 要求 Gmail 接口使用你自己的 Google Cloud OAuth 桌面应用 JSON。点击按钮将自动让你选择下载的 JSON 文件（若已配置过会自动复用），并直接跳转浏览器完成 Gmail 授权。',
+        steps: [
+          '首次使用：点「前往 Google Cloud 下载凭证」，启用 Gmail API 并下载桌面应用 OAuth JSON 文件',
+          '点「在浏览器中授权 Gmail」选中该 JSON 文件，软件会自动归档并弹出浏览器完成登录授权',
+        ],
+      },
       mcpServer: {
         serverKey: 'gmail',
         transport: 'stdio',
@@ -250,7 +296,17 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: 'Build with Google',
       description: '接入 Google Gemini 多模态生成、结构化输出、Live API 与批处理工作流。',
       docsUrl: 'https://ai.google.dev/gemini-api/docs',
-      authHint: '需配置 GEMINI_API_KEY',
+      authHint: '前往 Google AI Studio 获取密钥后粘贴保存',
+      authGuide: {
+        kind: 'web-token',
+        buttonLabel: '前往 Google AI Studio 获取密钥',
+        actionUrl: 'https://aistudio.google.com/apikey',
+        summary: '点击打开 Google AI Studio，一键创建 API Key 后复制粘贴到下方即可。',
+        steps: [
+          '点击上方按钮打开 Google AI Studio 密钥页并登录 Google 账号',
+          '点击「Create API key」生成密钥并复制，粘贴到下方保存即可',
+        ],
+      },
       mcpServer: {
         serverKey: 'gemini-api',
         transport: 'stdio',
@@ -287,7 +343,13 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: 'Build with Google',
       description: '官方 Firebase MCP，管理 Firestore、Authentication、Hosting 与安全规则部署。',
       docsUrl: 'https://firebase.google.com/docs/cli/mcp-server',
-      authHint: '复用本机 `firebase login` 登录态',
+      authHint: '支持一键在浏览器中登录 Firebase 账号',
+      authGuide: {
+        kind: 'cli-browser',
+        cliLoginId: 'firebase',
+        buttonLabel: '在浏览器中登录 Firebase',
+        summary: '点击按钮自动打开浏览器登录你的 Google / Firebase 账号，无需手动输入命令。',
+      },
       mcpServer: {
         serverKey: 'firebase',
         transport: 'stdio',
@@ -339,7 +401,18 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: '开发与云平台',
       description: '官方 GitHub MCP，管理仓库、Issue、Pull Request、代码检索与 Actions 状态。',
       docsUrl: 'https://github.com/github/github-mcp-server',
-      authHint: '需配置 GitHub Personal Access Token',
+      authHint: '支持一键跳转 GitHub 浏览器登录，或前往预设权限页生成令牌',
+      authGuide: {
+        kind: 'github-browser',
+        buttonLabel: '一键跳转 GitHub 登录',
+        actionUrl: 'https://github.com/settings/tokens/new?description=Sigma+Desk&scopes=repo,read:org,workflow',
+        fallbackUrlLabel: '前往预设权限页生成令牌',
+        summary: '点击按钮自动检测或拉起浏览器完成 GitHub 授权并回填令牌；若本机未装 GitHub CLI，将直接打开已自动勾好权限的 GitHub 令牌页，只需拉到底部点生成并粘贴即可。',
+        steps: [
+          '点击「一键跳转 GitHub 登录」完成网页授权（若打开令牌页，直接拉到底部点绿色 Generate token）',
+          '授权成功会自动保存；若是手动生成的令牌，复制粘贴到下方点保存即可',
+        ],
+      },
       mcpServer: {
         serverKey: 'github',
         transport: 'stdio',
@@ -432,7 +505,12 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: '开发与云平台',
       description: '官方 Cloudflare 远程 MCP，管理 Workers、KV、R2 对象存储、D1 与站点部署。',
       docsUrl: 'https://developers.cloudflare.com/agents/model-context-protocol/',
-      authHint: '首次连接按远程 MCP OAuth 授权登录',
+      authHint: '支持在浏览器中一键 OAuth 授权登录',
+      authGuide: {
+        kind: 'mcp-oauth',
+        buttonLabel: '在浏览器中授权登录',
+        summary: '点击按钮后自动打开 Cloudflare 授权页，确认登录即可直接连接，无需手动配置 Token。',
+      },
       mcpServer: {
         serverKey: 'cloudflare',
         transport: 'http',
@@ -498,7 +576,12 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: '设计与团队协作',
       description: '官方 Figma 远程 MCP，读取设计稿节点、组件规范与 Design Tokens 直接转前端代码。',
       docsUrl: 'https://help.figma.com/hc/en-us/articles/32132100833559',
-      authHint: '支持 Figma 远程 MCP OAuth 授权',
+      authHint: '支持在浏览器中一键 OAuth 授权登录',
+      authGuide: {
+        kind: 'mcp-oauth',
+        buttonLabel: '在浏览器中授权登录',
+        summary: '点击按钮后自动打开 Figma 官方授权页，登录并同意授权即可直接使用，无需填写 Token。',
+      },
       mcpServer: {
         serverKey: 'figma',
         transport: 'http',
@@ -528,7 +611,12 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: '设计与团队协作',
       description: '官方 Notion 远程 MCP，检索、阅读、归纳和更新团队知识库页面与数据库。',
       docsUrl: 'https://developers.notion.com/docs/mcp',
-      authHint: '支持 Notion 远程 MCP OAuth 授权',
+      authHint: '支持在浏览器中一键 OAuth 授权登录',
+      authGuide: {
+        kind: 'mcp-oauth',
+        buttonLabel: '在浏览器中授权登录',
+        summary: '点击按钮后自动打开 Notion 官方授权页，选择要共享的工作区与页面即可完成连接。',
+      },
       mcpServer: {
         serverKey: 'notion',
         transport: 'http',
@@ -555,7 +643,12 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: '设计与团队协作',
       description: '官方 Linear 远程 MCP，检索、创建与跟踪研发 Issue、Cycle 进度与项目路线图。',
       docsUrl: 'https://linear.app/docs/mcp',
-      authHint: '支持 Linear 远程 MCP OAuth 授权',
+      authHint: '支持在浏览器中一键 OAuth 授权登录',
+      authGuide: {
+        kind: 'mcp-oauth',
+        buttonLabel: '在浏览器中授权登录',
+        summary: '点击按钮后自动打开 Linear 官方授权页，点同意即可直接连接，无需配置 Token。',
+      },
       mcpServer: {
         serverKey: 'linear',
         transport: 'http',
@@ -582,7 +675,12 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: '设计与团队协作',
       description: '官方 Canva 远程 MCP，浏览、创建、调整尺寸与品牌审阅 Canva 视觉设计稿。',
       docsUrl: 'https://www.canva.dev/docs/connect/canva-mcp-server/',
-      authHint: '支持 Canva 远程 MCP OAuth 授权',
+      authHint: '支持在浏览器中一键 OAuth 授权登录',
+      authGuide: {
+        kind: 'mcp-oauth',
+        buttonLabel: '在浏览器中授权登录',
+        summary: '点击按钮后自动打开 Canva 官方授权页，确认登录即可直接调用设计工具。',
+      },
       mcpServer: {
         serverKey: 'canva',
         transport: 'http',
@@ -609,7 +707,12 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: '设计与团队协作',
       description: '官方 Atlassian 远程 MCP，打通 Jira 工单跟踪与 Confluence 团队知识文档。',
       docsUrl: 'https://www.atlassian.com/platform/remote-mcp-server',
-      authHint: '支持 Atlassian 远程 MCP OAuth 授权',
+      authHint: '支持在浏览器中一键 OAuth 授权登录',
+      authGuide: {
+        kind: 'mcp-oauth',
+        buttonLabel: '在浏览器中授权登录',
+        summary: '点击按钮后自动打开 Atlassian 授权页，选择你的 Jira / Confluence 站点即可直接连接。',
+      },
       mcpServer: {
         serverKey: 'atlassian',
         transport: 'http',
@@ -636,7 +739,17 @@ export const pluginLibrary: LibraryPlugin[] = [
       category: '设计与团队协作',
       description: '连接 Slack 工作区，检索频道讨论、总结关键进展并起草团队同步消息。',
       docsUrl: 'https://github.com/modelcontextprotocol/servers',
-      authHint: '需配置 Slack Bot Token 与 Team ID',
+      authHint: '前往 Slack 应用页获取 Bot Token 后粘贴保存',
+      authGuide: {
+        kind: 'web-token',
+        buttonLabel: '前往 Slack 应用页获取令牌',
+        actionUrl: 'https://api.slack.com/apps',
+        summary: '在 Slack 网页端安装应用到工作区，复制以 xoxb- 开头的 Bot Token 填入下方即可。',
+        steps: [
+          '点击上方按钮打开 Slack Apps 页面并选择你的工作区应用',
+          '在 OAuth & Permissions 复制 Bot User OAuth Token（xoxb-...）填入下方保存',
+        ],
+      },
       mcpServer: {
         serverKey: 'slack',
         transport: 'stdio',
@@ -681,8 +794,15 @@ export const pluginLibrary: LibraryPlugin[] = [
       description:
         'Google Cloud 数据工程与数据库全栈套件：集成 BigQuery、Cloud Storage (GCS)、Cloud SQL、AlloyDB、Spanner、Firestore、Bigtable 与 Spark 分析技能与 MCP 连接。',
       docsUrl: 'https://googleapis.github.io/genai-toolbox/',
-      authHint:
-        '启用前先在下方填入 GCP Project ID 并保存；本机需已安装 Google Cloud MCP Toolbox（toolbox）及完成 gcloud auth application-default login。未填写凭证前不会写入 mcp.json，配套分析技能可直接使用。',
+      authHint: '支持一键在浏览器登录 Google Cloud，并填写 GCP Project ID',
+      authGuide: {
+        kind: 'cli-browser',
+        cliLoginId: 'gcloud-adc',
+        buttonLabel: '在浏览器中登录 Google Cloud',
+        actionUrl: 'https://console.cloud.google.com/',
+        fallbackUrlLabel: '打开控制台查看 Project ID',
+        summary: '先点击按钮在浏览器完成 Google Cloud 账号登录，再在下方填入 GCP Project ID 并保存。',
+      },
       mcpServer: {
         serverKey: 'data-agent-kit',
         transport: 'stdio',

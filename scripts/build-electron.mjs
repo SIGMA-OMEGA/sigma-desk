@@ -28,6 +28,10 @@ fs.copyFileSync(
   path.resolve('electron/local-asr-worker.cjs'),
   path.join(outdir, 'local-asr-worker.cjs')
 );
+fs.copyFileSync(
+  path.resolve('electron/pi-oauth-worker.mjs'),
+  path.join(outdir, 'pi-oauth-worker.mjs')
+);
 
 const browserExtension = path.join(outdir, 'browser-extension');
 for (const name of ['browser-tool.json', 'browser-tool-mcp.cjs']) {
@@ -36,6 +40,14 @@ for (const name of ['browser-tool.json', 'browser-tool-mcp.cjs']) {
 fs.mkdirSync(browserExtension, { recursive: true });
 for (const name of ['manifest.json', 'popup.html', 'popup.css', 'popup.js']) {
   fs.copyFileSync(path.resolve('browser-extension', name), path.join(browserExtension, name));
+}
+const browserExtensionIcons = path.join(browserExtension, 'icons');
+fs.mkdirSync(browserExtensionIcons, { recursive: true });
+for (const size of ['16', '32', '48', '128']) {
+  fs.copyFileSync(
+    path.resolve('browser-extension', 'icons', `icon${size}.png`),
+    path.join(browserExtensionIcons, `icon${size}.png`)
+  );
 }
 await esbuild.build({
   entryPoints: ['browser-extension/worker.ts'],

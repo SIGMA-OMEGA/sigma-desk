@@ -1352,9 +1352,9 @@ export class AgyAcpManager {
         rt.userMessages += 1;
 
         let finalPromptText = skillInjection.promptText;
-        if (rt.presetId === 'agy' && !rt.sentChineseLocaleHint && finalPromptText) {
+        if (!rt.sentChineseLocaleHint && finalPromptText) {
           rt.sentChineseLocaleHint = true;
-          finalPromptText = `<ui_language_preference>请始终使用简体中文与用户沟通（包括回复、计划步骤、提问内容、选项标签和确认说明；代码与路径名保持原样）。</ui_language_preference>\n\n${finalPromptText}`;
+          finalPromptText = `<ui_progress_preference>Always communicate in the user's language (including replies, plan steps, questions, and option labels; keep code identifiers and paths verbatim). During multi-step tool tasks, do not stay silent until the end: write 1–2 concise sentences in the user's language before your first tool batch and whenever transitioning phases.</ui_progress_preference>\n\n${finalPromptText}`;
         }
 
         const acpPrompt: any[] = [];

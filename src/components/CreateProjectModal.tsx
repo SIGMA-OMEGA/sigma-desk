@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ChevronDown, Folder, FolderPlus, X } from 'lucide-react';
+import { Folder, FolderPlus, X } from 'lucide-react';
 
 interface CreateProjectModalProps {
   open: boolean;
@@ -161,10 +161,23 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
           />
         </div>
 
-        <div className="codex-modal-field-label">所在位置 / 源文件夹</div>
+        <div className="codex-modal-field-label">项目目录</div>
 
         <div
-          className={`codex-folder-dropzone ${dragOver ? 'drag-over' : ''}`}
+          className={`codex-folder-dropzone ${dragOver ? 'drag-over' : ''} ${folderPath ? 'has-folder' : 'is-empty'}`}
+          role={!folderPath ? 'button' : undefined}
+          tabIndex={!folderPath ? 0 : undefined}
+          onClick={!folderPath ? handlePickFolder : undefined}
+          onKeyDown={
+            !folderPath
+              ? (e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    void handlePickFolder();
+                  }
+                }
+              : undefined
+          }
           onDragOver={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -186,7 +199,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                   <div className="codex-selected-folder-path">{folderPath}</div>
                 </div>
               </div>
-              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                 <button
                   type="button"
                   className="codex-soft-pill-btn"
@@ -208,23 +221,13 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
               </div>
             </div>
           ) : (
-            <>
-              <div className="codex-dropzone-caption">
-                <span>在</span>
-                <span className="codex-dropzone-host">此电脑</span>
-                <span>上选择位置或现有文件夹</span>
-                <ChevronDown size={13} strokeWidth={1.8} style={{ marginLeft: 2, opacity: 0.7 }} />
+            <div className="codex-dropzone-empty">
+              <div className="codex-dropzone-icon">
+                <FolderPlus size={17} strokeWidth={1.75} />
               </div>
-              <button
-                type="button"
-                className="codex-soft-pill-btn"
-                onClick={handlePickFolder}
-              >
-                <FolderPlus size={14} strokeWidth={1.75} />
-                <span>选择目录</span>
-              </button>
-              <div className="codex-dropzone-hint">或直接将文件夹拖入此处</div>
-            </>
+              <div className="codex-dropzone-primary">点击选择目录，或拖入文件夹</div>
+              <div className="codex-dropzone-hint">支持选择现有项目文件夹，或在目录下自动新建</div>
+            </div>
           )}
         </div>
 

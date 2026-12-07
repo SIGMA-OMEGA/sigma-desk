@@ -10,6 +10,7 @@ import { normalizeUserQuestions, readQuestionAnswers } from './user-question';
 import {
   appendLocalSessionMessage,
   findProviderConfig,
+  getConfiguredProviders,
   readLocalSessionMessages,
   resolveCodexLaunchSpec,
 } from './cli-engines';
@@ -67,6 +68,8 @@ interface CodexRuntime {
   codexThreadId: string | null;
   activeTurnId: string | null;
   injectedSkillsSignature: string;
+  sentProgressHint: boolean;
+  currentAgentItemStreamed: boolean;
   availableModels: CodexModelItem[];
   currentModel: CodexModelItem | null;
   thinkingLevel: string;
@@ -104,10 +107,43 @@ function mapPermissionToCodex(mode: PermissionMode): {
   return { approvalPolicy: 'never', sandbox: 'workspace-write' };
 }
 
+function hasRateLimitWindow(rl: any): boolean {
+  return Boolean(rl && typeof rl === 'object' && (rl.primary || rl.secondary));
+}
+
+function normalizeResetMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 10_000_000_000 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum < 10_000_000_000 ? asNum * 1000 : asNum;
+    }
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return undefined;
+}
+
+function isRateLimitStale(rl: any, updatedAt: number): boolean {
+  if (!updatedAt || Date.now() - updatedAt > 120_000) return true;
+  const primaryReset = normalizeResetMs(rl?.primary?.resetsAt ?? rl?.primary?.resets_at);
+  if (primaryReset && primaryReset <= Date.now()) return true;
+  const secondaryReset = normalizeResetMs(rl?.secondary?.resetsAt ?? rl?.secondary?.resets_at);
+  if (secondaryReset && secondaryReset <= Date.now()) return true;
+  return false;
+}
+
 export class CodexRpcManager {
   private readonly runtimes = new Map<string, CodexRuntime>();
   private lastRateLimits: any = null;
   private lastRateLimitsAt = 0;
+  private rateLimitProbePromise: Promise<{
+    rateLimits: any;
+    updatedAt: number;
+    source: 'live';
+  }> | null = null;
 
   constructor(
     private readonly store: AppStore,
@@ -116,11 +152,160 @@ export class CodexRpcManager {
     private readonly browserTool?: (threadId: string) => BrowserToolLaunch | undefined,
   ) {}
 
-  public async readLiveRateLimits(): Promise<{
+  private async runOneShotAppServer(
+    provider: CliProviderConfig | undefined,
+    method: string,
+    params: Record<string, any>,
+    timeoutMs = 12000
+  ): Promise<{ ok: boolean; userAgent?: string; result?: any; error?: string }> {
+    const settings = this.store.getSettings();
+    const spec = resolveCodexLaunchSpec(provider?.binaryPath || settings.codexBinaryPath);
+    const apiKeyEnv = provider?.apiKey?.trim() ? { OPENAI_API_KEY: provider.apiKey.trim() } : {};
+    return new Promise((resolve) => {
+      let settled = false;
+      let stderrText = '';
+      let userAgent = 'Codex App Server';
+      const finish = (res: { ok: boolean; userAgent?: string; result?: any; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+        resolve(res);
+      };
+
+      let proc: ChildProcessWithoutNullStreams;
+      try {
+        proc = spawn(spec.command, [...spec.prefixArgs, 'app-server'], {
+          shell: spec.shell,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, ...(spec.envExtra ?? {}), ...apiKeyEnv },
+        });
+      } catch (err: any) {
+        settled = true;
+        resolve({ ok: false, error: err?.message || String(err) });
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        finish({
+          ok: false,
+          error: stderrText.trim() || `连接 codex app-server 超时（${Math.round(timeoutMs / 1000)} 秒）`,
+        });
+      }, timeoutMs);
+
+      let buf = Buffer.alloc(0);
+      proc.stdout.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        let idx = buf.indexOf(0x0a);
+        while (idx !== -1) {
+          let line = buf.subarray(0, idx);
+          buf = buf.subarray(idx + 1);
+          if (line.length > 0 && line[line.length - 1] === 0x0d) {
+            line = line.subarray(0, line.length - 1);
+          }
+          const raw = line.toString('utf-8').trim();
+          if (raw) {
+            try {
+              const msg = JSON.parse(raw);
+              if (msg.id === 1) {
+                if (msg.error) {
+                  finish({ ok: false, error: msg.error.message || JSON.stringify(msg.error) });
+                  return;
+                }
+                userAgent = String(msg.result?.userAgent || 'Codex App Server');
+                proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`);
+                proc.stdin.write(
+                  `${JSON.stringify({ jsonrpc: '2.0', id: 2, method, params })}\n`
+                );
+              } else if (msg.id === 2) {
+                if (msg.error) {
+                  finish({ ok: false, error: msg.error.message || JSON.stringify(msg.error) });
+                  return;
+                }
+                finish({ ok: true, userAgent, result: msg.result });
+                return;
+              }
+            } catch {
+              // ignore non-json
+            }
+          }
+          idx = buf.indexOf(0x0a);
+        }
+      });
+
+      proc.stderr.on('data', (chunk: Buffer) => {
+        stderrText += chunk.toString('utf-8');
+      });
+      proc.on('error', (err) => finish({ ok: false, error: err.message }));
+      proc.on('exit', (code) => {
+        if (!settled) {
+          finish({
+            ok: false,
+            error: stderrText.trim() || `codex app-server 提前退出 (code=${code ?? 'null'})`,
+          });
+        }
+      });
+
+      try {
+        proc.stdin.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+              clientInfo: { name: 'pi-desk', title: 'Pi Desk', version: '0.1.0' },
+              capabilities: { experimentalApi: true },
+            },
+          })}\n`,
+          'utf-8'
+        );
+      } catch (err: any) {
+        finish({ ok: false, error: err?.message || String(err) });
+      }
+    });
+  }
+
+  private async probeRateLimits(provider?: CliProviderConfig): Promise<{
+    rateLimits: any;
+    updatedAt: number;
+    source: 'live';
+  }> {
+    if (this.rateLimitProbePromise) return this.rateLimitProbePromise;
+    const run = (async () => {
+      const res = await this.runOneShotAppServer(provider, 'account/rateLimits/read', {}, 9000);
+      if (!res.ok) {
+        throw new Error(res.error || 'Codex 实时配额查询失败');
+      }
+      const rl = res.result?.rateLimits ?? res.result?.rate_limits ?? res.result;
+      if (!hasRateLimitWindow(rl)) {
+        throw new Error('Codex 未返回有效的配额窗口数据');
+      }
+      this.lastRateLimits = rl;
+      this.lastRateLimitsAt = Date.now();
+      return { rateLimits: rl, updatedAt: this.lastRateLimitsAt, source: 'live' as const };
+    })();
+    this.rateLimitProbePromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.rateLimitProbePromise === run) {
+        this.rateLimitProbePromise = null;
+      }
+    }
+  }
+
+  public async readLiveRateLimits(options?: { forceRefresh?: boolean }): Promise<{
     rateLimits: any;
     updatedAt: number;
     source: 'live' | 'cached';
+    error?: string;
   } | null> {
+    let probeError: string | undefined;
     const activeRt = Array.from(this.runtimes.values()).find(
       (rt) => rt.state === 'ready' || rt.state === 'streaming'
     );
@@ -128,20 +313,47 @@ export class CodexRpcManager {
       try {
         const res = await this.sendJsonRpc(activeRt, 'account/rateLimits/read', {}, 4500);
         const rl = res?.rateLimits ?? res?.rate_limits ?? res;
-        if (rl && typeof rl === 'object') {
+        if (hasRateLimitWindow(rl)) {
           this.lastRateLimits = rl;
           this.lastRateLimitsAt = Date.now();
           return { rateLimits: rl, updatedAt: this.lastRateLimitsAt, source: 'live' };
         }
-      } catch {
-        // Fallback to cached rateLimits or session jsonl
+      } catch (err: any) {
+        probeError = err?.message || String(err);
       }
     }
-    if (this.lastRateLimits) {
+
+    const codexProvider = getConfiguredProviders(this.store).find(
+      (p) => p.enabled && (p.presetId === 'codex' || p.protocol === 'codex-app-server')
+    );
+    const shouldProbe =
+      Boolean(codexProvider) &&
+      (Boolean(options?.forceRefresh) ||
+        !hasRateLimitWindow(this.lastRateLimits) ||
+        isRateLimitStale(this.lastRateLimits, this.lastRateLimitsAt));
+
+    if (shouldProbe) {
+      try {
+        return await this.probeRateLimits(codexProvider);
+      } catch (err: any) {
+        probeError = err?.message || String(err);
+      }
+    }
+
+    if (hasRateLimitWindow(this.lastRateLimits)) {
       return {
         rateLimits: this.lastRateLimits,
         updatedAt: this.lastRateLimitsAt,
         source: 'cached',
+        ...(probeError ? { error: probeError } : {}),
+      };
+    }
+    if (probeError) {
+      return {
+        rateLimits: null,
+        updatedAt: 0,
+        source: 'cached',
+        error: probeError,
       };
     }
     return null;
@@ -186,121 +398,21 @@ export class CodexRpcManager {
     modelsCount?: number;
     error?: string;
   }> {
-    const settings = this.store.getSettings();
-    const spec = resolveCodexLaunchSpec(provider?.binaryPath || settings.codexBinaryPath);
-    return new Promise((resolve) => {
-      let settled = false;
-      let stderrText = '';
-      let userAgent = 'Codex App Server';
-      const finish = (res: {
-        ok: boolean;
-        agentName?: string;
-        version?: string;
-        modelsCount?: number;
-        error?: string;
-      }) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        try {
-          proc.kill();
-        } catch {
-          // ignore
-        }
-        resolve(res);
-      };
-
-      const proc = spawn(spec.command, [...spec.prefixArgs, 'app-server'], {
-        shell: spec.shell,
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, ...(spec.envExtra ?? {}) },
-      });
-
-      const timer = setTimeout(() => {
-        finish({
-          ok: false,
-          error: stderrText.trim() || '连接 codex app-server 握手超时（12 秒）',
-        });
-      }, 12000);
-
-      let buf = Buffer.alloc(0);
-      proc.stdout.on('data', (chunk: Buffer) => {
-        buf = Buffer.concat([buf, chunk]);
-        let idx = buf.indexOf(0x0a);
-        while (idx !== -1) {
-          let line = buf.subarray(0, idx);
-          buf = buf.subarray(idx + 1);
-          if (line.length > 0 && line[line.length - 1] === 0x0d) {
-            line = line.subarray(0, line.length - 1);
-          }
-          const raw = line.toString('utf-8').trim();
-          if (raw) {
-            try {
-              const msg = JSON.parse(raw);
-              if (msg.id === 1) {
-                if (msg.error) {
-                  finish({ ok: false, error: msg.error.message || JSON.stringify(msg.error) });
-                  return;
-                }
-                userAgent = String(msg.result?.userAgent || 'Codex App Server');
-                // Send initialized + model/list to verify full readiness
-                proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`);
-                proc.stdin.write(
-                  `${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'model/list', params: { limit: 100 } })}\n`
-                );
-              } else if (msg.id === 2) {
-                const models = Array.isArray(msg.result?.data)
-                  ? msg.result.data
-                  : Array.isArray(msg.result?.models)
-                    ? msg.result.models
-                    : [];
-                finish({
-                  ok: true,
-                  agentName: 'Codex App Server',
-                  version: userAgent,
-                  modelsCount: models.length,
-                });
-                return;
-              }
-            } catch {
-              // ignore non-json
-            }
-          }
-          idx = buf.indexOf(0x0a);
-        }
-      });
-
-      proc.stderr.on('data', (chunk: Buffer) => {
-        stderrText += chunk.toString('utf-8');
-      });
-      proc.on('error', (err) => finish({ ok: false, error: err.message }));
-      proc.on('exit', (code) => {
-        if (!settled) {
-          finish({
-            ok: false,
-            error: stderrText.trim() || `codex app-server 提前退出 (code=${code ?? 'null'})`,
-          });
-        }
-      });
-
-      try {
-        proc.stdin.write(
-          `${JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'initialize',
-            params: {
-              clientInfo: { name: 'pi-desk', title: 'Pi Desk', version: '0.1.0' },
-              capabilities: { experimentalApi: true },
-            },
-          })}\n`,
-          'utf-8'
-        );
-      } catch (err: any) {
-        finish({ ok: false, error: err?.message || String(err) });
-      }
-    });
+    const res = await this.runOneShotAppServer(provider, 'model/list', { limit: 100 }, 12000);
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    const models = Array.isArray(res.result?.data)
+      ? res.result.data
+      : Array.isArray(res.result?.models)
+        ? res.result.models
+        : [];
+    return {
+      ok: true,
+      agentName: 'Codex App Server',
+      version: res.userAgent || 'Codex App Server',
+      modelsCount: models.length,
+    };
   }
 
   public async ensureRuntime(threadId: string, forceRestart = false): Promise<CodexRuntime> {
@@ -377,6 +489,8 @@ export class CodexRpcManager {
       codexThreadId: null,
       activeTurnId: null,
       injectedSkillsSignature: '',
+      sentProgressHint: false,
+      currentAgentItemStreamed: false,
       availableModels: [],
       currentModel: null,
       thinkingLevel: 'medium',
@@ -464,7 +578,7 @@ export class CodexRpcManager {
       void this.sendJsonRpc(rt, 'account/rateLimits/read', {}, 6000)
         .then((rlRes) => {
           const rl = rlRes?.rateLimits ?? rlRes?.rate_limits ?? rlRes;
-          if (rl && typeof rl === 'object') {
+          if (hasRateLimitWindow(rl)) {
             this.lastRateLimits = rl;
             this.lastRateLimitsAt = Date.now();
           }
@@ -702,6 +816,7 @@ export class CodexRpcManager {
       case 'item/agentMessage/delta': {
         const delta = String(params.delta ?? params.textDelta ?? '');
         if (delta) {
+          rt.currentAgentItemStreamed = true;
           rt.turnText += delta;
           this.onEvent({
             threadId: rt.threadId,
@@ -773,6 +888,10 @@ export class CodexRpcManager {
         const item = params.item;
         if (!item || typeof item !== 'object') break;
         const itemType = String(item.type || '');
+        if (itemType === 'agentMessage') {
+          rt.currentAgentItemStreamed = false;
+          break;
+        }
         const isImageGen = /image[_-]?gen|generate[_-]?image|imageCreation/i.test(itemType);
         if (
           itemType === 'commandExecution' ||
@@ -856,8 +975,15 @@ export class CodexRpcManager {
         const item = params.item;
         if (!item || typeof item !== 'object') break;
         const itemType = String(item.type || '');
-        if (itemType === 'agentMessage' && typeof item.text === 'string' && !rt.turnText) {
-          rt.turnText = item.text;
+        if (itemType === 'agentMessage' && typeof item.text === 'string' && item.text.trim() && !rt.currentAgentItemStreamed) {
+          rt.turnText = rt.turnText ? `${rt.turnText}\n\n${item.text}` : item.text;
+          this.onEvent({
+            threadId: rt.threadId,
+            event: {
+              type: 'message_update',
+              assistantMessageEvent: { type: 'text_delta', delta: item.text },
+            },
+          });
         }
         const id = String(item.id || '');
         const tool = id ? rt.turnTools.get(id) : undefined;
@@ -910,7 +1036,7 @@ export class CodexRpcManager {
 
       case 'account/rateLimits/updated': {
         const rl = params?.rateLimits ?? params?.rate_limits ?? params;
-        if (rl && typeof rl === 'object') {
+        if (hasRateLimitWindow(rl)) {
           this.lastRateLimits = rl;
           this.lastRateLimitsAt = Date.now();
         }
@@ -1206,7 +1332,11 @@ export class CodexRpcManager {
         rt.userMessages += 1;
 
         const codexInput: any[] = [];
-        const promptText = skillInjection.promptText;
+        let promptText = skillInjection.promptText;
+        if (!rt.sentProgressHint && promptText) {
+          rt.sentProgressHint = true;
+          promptText = `<ui_progress_preference>Always respond in the user's language (unless rules specify otherwise). During multi-step tool tasks, do not stay silent until the end: write 1–2 concise sentences in the user's language before your first tool batch and whenever transitioning phases, and keep the task plan updated.</ui_progress_preference>\n\n${promptText}`;
+        }
         if (promptText) codexInput.push({ type: 'text', text: promptText });
         for (const img of images) {
           if (img?.data) {
@@ -1221,6 +1351,7 @@ export class CodexRpcManager {
         rt.state = 'streaming';
         rt.turnText = '';
         rt.turnThinking = '';
+        rt.currentAgentItemStreamed = false;
         rt.turnTools.clear();
         this.emitStatus(rt);
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -247,4 +247,61 @@ test('diffWorkspaceSnapshots handles empty baseline and snapshot capture speed',
     { status: 'A', path: 'hello.md', staged: false, added: 3, removed: 0 },
   ]);
   assert.match(diffs['hello.md'], /\+# Title/);
+});
+
+test('inspectUndoChanges and revertChangesSince restore multi-turn edits, recreate deleted files, and remove added files', async (t) => {
+  const cwd = makeTempDir(t, 'sigma-undo-cwd-');
+  const cacheBase = makeTempDir(t, 'sigma-undo-cache-');
+  mkdirSync(join(cwd, 'src'), { recursive: true });
+  writeFileSync(join(cwd, 'src', 'app.ts'), 'const v = 0;\n');
+  writeFileSync(join(cwd, 'src', 'old.ts'), 'export const keep = true;\n');
+
+  const tracker = new WorkspaceChangesTracker(cacheBase);
+
+  // Turn 1: modify app.ts (v0 -> v1)
+  const turn1Start = Date.now();
+  await tracker.beginTurn('thr_undo', cwd);
+  writeFileSync(join(cwd, 'src', 'app.ts'), 'const v = 1;\n');
+  tracker.noteAssistant('thr_undo', turn1Start + 5);
+  await tracker.finishTurn('thr_undo');
+
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Turn 2: modify app.ts (v1 -> v2), add new.ts, delete old.ts
+  const turn2Start = Date.now();
+  await tracker.beginTurn('thr_undo', cwd);
+  writeFileSync(join(cwd, 'src', 'app.ts'), 'const v = 2;\n');
+  writeFileSync(join(cwd, 'src', 'new.ts'), 'export const created = 1;\n');
+  unlinkSync(join(cwd, 'src', 'old.ts'));
+  tracker.noteAssistant('thr_undo', turn2Start + 5);
+  await tracker.finishTurn('thr_undo');
+
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Turn 3: modify app.ts again (v2 -> v3) and modify new.ts
+  const turn3Start = Date.now();
+  await tracker.beginTurn('thr_undo', cwd);
+  writeFileSync(join(cwd, 'src', 'app.ts'), 'const v = 3;\n');
+  writeFileSync(join(cwd, 'src', 'new.ts'), 'export const created = 2;\n');
+  tracker.noteAssistant('thr_undo', turn3Start + 5);
+  await tracker.finishTurn('thr_undo');
+
+  // Inspecting undo to before Turn 2 should restore app.ts to v1, recreate old.ts, and delete new.ts
+  const inspected = await tracker.inspectUndoChanges('thr_undo', turn2Start);
+  assert.deepEqual(inspected.unreversibleFiles, []);
+  assert.deepEqual(inspected.reversibleFiles, [
+    { path: 'src/app.ts', action: 'restore', added: 1, removed: 1 },
+    { path: 'src/new.ts', action: 'delete' },
+    { path: 'src/old.ts', action: 'recreate', added: 1, removed: 0 },
+  ]);
+
+  const result = await tracker.revertChangesSince('thr_undo', turn2Start, true);
+  assert.deepEqual(result, { restoredCount: 2, deletedCount: 1, skippedCount: 0 });
+  assert.equal(readFileSync(join(cwd, 'src', 'app.ts'), 'utf-8'), 'const v = 1;\n');
+  assert.equal(readFileSync(join(cwd, 'src', 'old.ts'), 'utf-8'), 'export const keep = true;\n');
+  assert.equal(existsSync(join(cwd, 'src', 'new.ts')), false);
+
+  // Only Turn 1 change record should remain persisted after undoing back to before Turn 2
+  const remaining = new WorkspaceChangesTracker(cacheBase).listTurnChanges('thr_undo');
+  assert.equal(remaining.length, 1);
 });

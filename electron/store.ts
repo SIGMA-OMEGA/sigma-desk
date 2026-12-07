@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { app } from 'electron';
+import { STANDALONE_CONVERSATIONS_PROJECT_ID } from './types';
 import type {
   AgentEngine,
   AppSettings,
@@ -66,6 +67,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultEngine: 'pi',
   cliProviders: DEFAULT_CLI_PROVIDERS,
   defaultPermissionMode: 'full',
+  queuedMessageMode: 'steer',
+  sendMessageShortcut: 'enter',
   voice: {
     sttEngine: 'local-paraformer',
     localParaformerDefaultApplied: true,
@@ -90,6 +93,7 @@ export class AppStore {
   private readonly storePath: string;
   private readonly sessionsDir: string;
   private readonly skillsDir: string;
+  private readonly standaloneWorkspaceDir: string;
   private data: AppStoreData;
   private memoryPromptProvider?: (projectId?: string) => { text: string; signature: string };
 
@@ -98,10 +102,12 @@ export class AppStore {
     this.storePath = path.join(this.baseDir, 'store.json');
     this.sessionsDir = path.join(this.baseDir, 'sessions');
     this.skillsDir = path.join(this.baseDir, 'skills');
+    this.standaloneWorkspaceDir = path.join(this.baseDir, 'conversations-workspace');
 
     fs.mkdirSync(this.baseDir, { recursive: true });
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     fs.mkdirSync(this.skillsDir, { recursive: true });
+    fs.mkdirSync(this.standaloneWorkspaceDir, { recursive: true });
 
     this.data = this.load();
   }
@@ -276,6 +282,19 @@ export class AppStore {
   }
 
   public getProject(id: string): ProjectItem | undefined {
+    if (id === STANDALONE_CONVERSATIONS_PROJECT_ID) {
+      fs.mkdirSync(this.standaloneWorkspaceDir, { recursive: true });
+      return {
+        id: STANDALONE_CONVERSATIONS_PROJECT_ID,
+        name: '对话',
+        path: this.standaloneWorkspaceDir,
+        pinned: false,
+        gitEnabled: false,
+        createdAt: 0,
+        updatedAt: 0,
+        skillOverrides: {},
+      };
+    }
     return this.data.projects.find((p) => p.id === id);
   }
 
@@ -315,6 +334,7 @@ export class AppStore {
         ThreadItem,
         | 'title'
         | 'pinned'
+        | 'pinnedAt'
         | 'permissionMode'
         | 'engine'
         | 'externalSessionId'
@@ -326,8 +346,51 @@ export class AppStore {
   ): ThreadItem | null {
     const target = this.data.threads.find((t) => t.id === id);
     if (!target) return null;
+    const keys = Object.keys(patch);
+    const onlyPinToggle =
+      keys.length > 0 && keys.every((k) => k === 'pinned' || k === 'pinnedAt');
     Object.assign(target, patch);
-    target.updatedAt = Date.now();
+    if (patch.pinned === true) {
+      target.pinnedAt = patch.pinnedAt ?? Date.now();
+    } else if (patch.pinned === false) {
+      delete target.pinnedAt;
+    }
+    if (!onlyPinToggle) {
+      target.updatedAt = Date.now();
+    }
+    this.save();
+    return { ...target };
+  }
+
+  public recordThreadActivity(id: string, timestamp = Date.now()): boolean {
+    const thread = this.data.threads.find((item) => item.id === id);
+    if (!thread) return false;
+    const project = this.data.projects.find((item) => item.id === thread.projectId);
+    const threadChanged = timestamp > thread.updatedAt;
+    const projectChanged = project && timestamp > project.updatedAt;
+    if (!threadChanged && !projectChanged) return false;
+    if (threadChanged) thread.updatedAt = timestamp;
+    if (project && projectChanged) project.updatedAt = timestamp;
+    this.save();
+    return true;
+  }
+
+  public archiveThread(id: string): ThreadItem | null {
+    const target = this.data.threads.find((t) => t.id === id);
+    if (!target) return null;
+    target.archived = true;
+    target.archivedAt = Date.now();
+    target.pinned = false;
+    delete target.pinnedAt;
+    this.save();
+    return { ...target };
+  }
+
+  public unarchiveThread(id: string): ThreadItem | null {
+    const target = this.data.threads.find((t) => t.id === id);
+    if (!target) return null;
+    target.archived = false;
+    delete target.archivedAt;
     this.save();
     return { ...target };
   }

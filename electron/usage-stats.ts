@@ -133,6 +133,7 @@ export interface CliQuotaItem {
   updatedAt?: number;
   windows: CliQuotaWindow[];
   note?: string;
+  syncError?: string;
 }
 
 function emptyBucket(): TokenCostBucket {
@@ -479,6 +480,7 @@ interface ParsedSessionUsageEntry {
     cost: number;
   };
   imageUsage?: ImageUsage;
+  unattributedCompaction?: true;
 }
 
 interface CachedSessionUsageFile {
@@ -539,6 +541,7 @@ function readParsedSessionEntries(
     let turns = 0;
     let toolCalls = 0;
     let imageUsage: ImageUsage | undefined;
+    let unattributedCompaction: true | undefined;
 
     if (entry.type === 'message' && entry.message) {
       const msg = entry.message;
@@ -596,6 +599,24 @@ function readParsedSessionEntries(
           imageUsage = recorded.imageUsage;
         }
         turns = 1;
+      } else if (msg.role === 'toolResult' && msg.toolName === 'agent_team' && Array.isArray(msg.details?.agentTeamUsage)) {
+        // One team result may contain multiple completions from different providers.
+        // Suffix the entry ID so branched histories dedupe each completion separately.
+        for (const [index, record] of msg.details.agentTeamUsage.entries()) {
+          if (typeof record?.provider !== 'string' || !record.provider.trim() ||
+              typeof record.model !== 'string' || !record.model.trim()) continue;
+          const usage = extractUsageNumber(record.usage);
+          if (usage.totalTokens <= 0 && usage.cost <= 0) continue;
+          entries.push({
+            id: typeof entry.id === 'string' ? `${entry.id}:team:${index}` : undefined,
+            ts: Number.isFinite(record.timestamp) && record.timestamp > 0 ? record.timestamp : ts,
+            provider: record.provider.trim(),
+            model: record.model.trim(),
+            turns: 0,
+            toolCalls: 0,
+            usage,
+          });
+        }
       } else if (msg.role === 'toolResult' && msg.usage) {
         usageObj = msg.usage;
         provider = 'tool';
@@ -604,8 +625,13 @@ function readParsedSessionEntries(
     } else if (entry.type === 'compaction' && entry.usage) {
       usageObj = entry.usage;
       ts = entry.timestamp ? Date.parse(entry.timestamp) || 0 : 0;
-      provider = String(entry.provider || 'compaction');
-      model = String(entry.model || 'compaction');
+      provider = String(entry.provider ?? '').trim();
+      model = String(entry.model ?? '').trim();
+      // Pi normally records usage on compaction entries without the model or provider.
+      // Keep that usage in totals without creating (or looking up prices for) a fake model.
+      if ([provider, model].some((value) => !value || /^(compaction|unknown)$/i.test(value))) {
+        unattributedCompaction = true;
+      }
     }
 
     if (!usageObj) continue;
@@ -621,6 +647,7 @@ function readParsedSessionEntries(
       toolCalls,
       usage: u,
       imageUsage,
+      unattributedCompaction,
     });
   }
 
@@ -666,8 +693,12 @@ function consolidateUnrecordedImageRows(imageModelMap: Map<string, ImageUsageRow
 
 export function computeUsageAnalytics(
   store: AppStore,
-  range: UsageTimeRange = 'all'
+  range: UsageTimeRange = 'all',
+  options?: { forceRefresh?: boolean }
 ): UsageAnalyticsReport {
+  if (options?.forceRefresh) {
+    sessionUsageCache.clear();
+  }
   const snapshot = store.getSnapshot();
   const minTs = getRangeStartMs(range);
   const usdToCnyRate =
@@ -762,11 +793,13 @@ export function computeUsageAnalytics(
       const model = rec.model;
       const entry = { id: rec.id };
 
-      const provider = usageProviderId(rec.provider, providers, model);
+      const provider = rec.unattributedCompaction ? '' : usageProviderId(rec.provider, providers, model);
       const modelKey = usageModelKey(provider, model);
       const isSubscription = SUBSCRIPTION_PROVIDERS.has(provider.toLowerCase());
-      const manualRate = customCostMap.get(modelKey) ?? customCostMap.get(model.trim().toLowerCase());
-      const savedOfficial = snapshot.settings.officialModelPricing?.[modelKey];
+      const manualRate = rec.unattributedCompaction
+        ? undefined : customCostMap.get(modelKey) ?? customCostMap.get(model.trim().toLowerCase());
+      const savedOfficial = rec.unattributedCompaction
+        ? undefined : snapshot.settings.officialModelPricing?.[modelKey];
       const apiHost = providerHosts.get(provider.toLowerCase());
       const deepseek = publishedDeepSeekPrice(apiHost, model);
       const savedForEndpoint = savedOfficial && (!apiHost || !savedOfficial.apiHost || savedOfficial.apiHost === apiHost)
@@ -901,31 +934,33 @@ export function computeUsageAnalytics(
         if (entryHasPricing) pHolder.row.hasPricing = true;
         if (ts > pHolder.row.lastUsedAt) pHolder.row.lastUsedAt = ts;
 
-        let pm = pHolder.modelMap.get(modelKey);
-        if (!pm) {
-          pm = {
-            ...emptyBucket(),
-            key: modelKey,
-            provider,
-            model,
-            lastUsedAt: 0,
-            hasPricing: entryHasPricing,
-            unpricedTokens: 0,
-            isSubscription,
-            currency,
-            nativeCost: 0,
-            pricingRate,
-            officialPrice,
-          };
-          pHolder.modelMap.set(modelKey, pm);
+        if (!rec.unattributedCompaction) {
+          let pm = pHolder.modelMap.get(modelKey);
+          if (!pm) {
+            pm = {
+              ...emptyBucket(),
+              key: modelKey,
+              provider,
+              model,
+              lastUsedAt: 0,
+              hasPricing: entryHasPricing,
+              unpricedTokens: 0,
+              isSubscription,
+              currency,
+              nativeCost: 0,
+              pricingRate,
+              officialPrice,
+            };
+            pHolder.modelMap.set(modelKey, pm);
+          }
+          if (entryHasPricing) pm.hasPricing = true;
+          else pm.unpricedTokens += delta.totalTokens;
+          if (pricingRate && u.totalTokens > 0) pm.pricingRate = pricingRate;
+          if (configuredRate && entryHasPricing && u.totalTokens > 0) pm.currency = currency;
+          addToBucket(pm, delta);
+          pm.nativeCost = pm.currency === 'CNY' ? pm.costCny + pm.costUsd * usdToCnyRate : pm.cost;
+          if (ts > pm.lastUsedAt) pm.lastUsedAt = ts;
         }
-        if (entryHasPricing) pm.hasPricing = true;
-        else pm.unpricedTokens += delta.totalTokens;
-        if (pricingRate && u.totalTokens > 0) pm.pricingRate = pricingRate;
-        if (configuredRate && entryHasPricing && u.totalTokens > 0) pm.currency = currency;
-        addToBucket(pm, delta);
-        pm.nativeCost = pm.currency === 'CNY' ? pm.costCny + pm.costUsd * usdToCnyRate : pm.cost;
-        if (ts > pm.lastUsedAt) pm.lastUsedAt = ts;
       }
 
       // Aggregate globally (deduplicating branched parent entries)
@@ -933,31 +968,33 @@ export function computeUsageAnalytics(
         if (dedupeKey) globalSeenEntries.add(dedupeKey);
         addToBucket(globalTotals, delta);
 
-        let gm = globalModelMap.get(modelKey);
-        if (!gm) {
-          gm = {
-            ...emptyBucket(),
-            key: modelKey,
-            provider,
-            model,
-            lastUsedAt: 0,
-            hasPricing: entryHasPricing,
-            unpricedTokens: 0,
-            isSubscription,
-            currency,
-            nativeCost: 0,
-            pricingRate,
-            officialPrice,
-          };
-          globalModelMap.set(modelKey, gm);
+        if (!rec.unattributedCompaction) {
+          let gm = globalModelMap.get(modelKey);
+          if (!gm) {
+            gm = {
+              ...emptyBucket(),
+              key: modelKey,
+              provider,
+              model,
+              lastUsedAt: 0,
+              hasPricing: entryHasPricing,
+              unpricedTokens: 0,
+              isSubscription,
+              currency,
+              nativeCost: 0,
+              pricingRate,
+              officialPrice,
+            };
+            globalModelMap.set(modelKey, gm);
+          }
+          if (entryHasPricing) gm.hasPricing = true;
+          else gm.unpricedTokens += delta.totalTokens;
+          if (pricingRate && u.totalTokens > 0) gm.pricingRate = pricingRate;
+          if (configuredRate && entryHasPricing && u.totalTokens > 0) gm.currency = currency;
+          addToBucket(gm, delta);
+          gm.nativeCost = gm.currency === 'CNY' ? gm.costCny + gm.costUsd * usdToCnyRate : gm.cost;
+          if (ts > gm.lastUsedAt) gm.lastUsedAt = ts;
         }
-        if (entryHasPricing) gm.hasPricing = true;
-        else gm.unpricedTokens += delta.totalTokens;
-        if (pricingRate && u.totalTokens > 0) gm.pricingRate = pricingRate;
-        if (configuredRate && entryHasPricing && u.totalTokens > 0) gm.currency = currency;
-        addToBucket(gm, delta);
-        gm.nativeCost = gm.currency === 'CNY' ? gm.costCny + gm.costUsd * usdToCnyRate : gm.cost;
-        if (ts > gm.lastUsedAt) gm.lastUsedAt = ts;
       }
     }
 
@@ -1088,11 +1125,11 @@ function parseCodexRateLimitObject(
   return { windows, planLabel, creditsLabel };
 }
 
-function readLatestCodexSessionRateLimits(): {
+function readLatestCodexSessionRateLimits(forceRefresh = false): {
   rateLimits: any;
   updatedAt: number;
 } | null {
-  if (cachedCodexQuotaSnap && Date.now() - cachedCodexQuotaSnap.checkedAt < 30_000) {
+  if (!forceRefresh && cachedCodexQuotaSnap && Date.now() - cachedCodexQuotaSnap.checkedAt < 30_000) {
     return cachedCodexQuotaSnap.value;
   }
   const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
@@ -1163,7 +1200,8 @@ function readLatestCodexSessionRateLimits(): {
 
 export function collectCliQuotas(
   store: AppStore,
-  codexLive?: { rateLimits: any; updatedAt: number; source: 'live' | 'cached' } | null
+  codexLive?: { rateLimits: any; updatedAt: number; source: 'live' | 'cached'; error?: string } | null,
+  options?: { forceRefresh?: boolean }
 ): CliQuotaItem[] {
   const providers = store.getSettings().cliProviders ?? [];
   const enabledProviders = providers.filter((p) => p.enabled);
@@ -1172,33 +1210,46 @@ export function collectCliQuotas(
   return targetList.map((p) => {
     const preset = p.presetId || p.id;
     if (preset === 'codex' || p.protocol === 'codex-app-server') {
-      const liveParsed = codexLive ? parseCodexRateLimitObject(codexLive.rateLimits) : null;
+      const liveParsed =
+        codexLive?.source === 'live' && codexLive.rateLimits
+          ? parseCodexRateLimitObject(codexLive.rateLimits)
+          : null;
       if (liveParsed) {
         return {
           engineId: p.id,
           presetId: preset,
           displayName: p.displayName || 'Codex',
           status: 'available',
-          sourceLabel: codexLive?.source === 'live' ? '实时 RPC 查询' : '当前会话缓存',
+          sourceLabel: '实时 RPC 查询',
           planLabel: liveParsed.planLabel,
           creditsLabel: liveParsed.creditsLabel,
           updatedAt: codexLive?.updatedAt,
           windows: liveParsed.windows,
         };
       }
-      const fromFile = readLatestCodexSessionRateLimits();
+
+      const cachedParsed = codexLive?.rateLimits
+        ? parseCodexRateLimitObject(codexLive.rateLimits)
+        : null;
+      const fromFile = readLatestCodexSessionRateLimits(Boolean(options?.forceRefresh));
       const fileParsed = fromFile ? parseCodexRateLimitObject(fromFile.rateLimits) : null;
-      if (fileParsed) {
+
+      const useFile =
+        Boolean(fileParsed) &&
+        (!cachedParsed || (fromFile?.updatedAt ?? 0) >= (codexLive?.updatedAt ?? 0));
+      const fallbackParsed = useFile ? fileParsed : cachedParsed;
+      if (fallbackParsed) {
         return {
           engineId: p.id,
           presetId: preset,
           displayName: p.displayName || 'Codex',
           status: 'available',
-          sourceLabel: '最近 Codex 会话快照',
-          planLabel: fileParsed.planLabel,
-          creditsLabel: fileParsed.creditsLabel,
-          updatedAt: fromFile?.updatedAt,
-          windows: fileParsed.windows,
+          sourceLabel: useFile ? '最近 Codex 会话快照' : '当前会话缓存',
+          planLabel: fallbackParsed.planLabel,
+          creditsLabel: fallbackParsed.creditsLabel,
+          updatedAt: useFile ? fromFile?.updatedAt : codexLive?.updatedAt,
+          windows: fallbackParsed.windows,
+          ...(codexLive?.error ? { syncError: codexLive.error } : {}),
         };
       }
       return {
@@ -1207,7 +1258,10 @@ export function collectCliQuotas(
         displayName: p.displayName || 'Codex',
         status: 'waiting',
         windows: [],
-        note: '发起一次 Codex 对话后将自动同步 5 小时与 7 天剩余额度。',
+        note: codexLive?.error
+          ? '实时查询未能完成，发起一次 Codex 对话后将自动同步 5 小时与 7 天剩余额度。'
+          : '发起一次 Codex 对话后将自动同步 5 小时与 7 天剩余额度。',
+        ...(codexLive?.error ? { syncError: codexLive.error } : {}),
       };
     }
 

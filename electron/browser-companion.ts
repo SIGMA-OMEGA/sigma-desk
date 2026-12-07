@@ -5,8 +5,10 @@ import path from 'node:path';
 import { BROWSER_COMPANION_PORT, safeBrowserUrl, type BrowserConnectionInfo, type BrowserTabInfo } from './browser-protocol';
 
 const ONLINE_MS = 40_000;
+const REVOKED_TTL_MS = 24 * 60 * 60_000;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 type Profile = Omit<BrowserConnectionInfo, 'online'> & { origin: string; secretHash: string };
+type RevokedProfile = { origin: string; secretHash: string; expiresAt: number };
 type Inventory = { seenAt: number; tabs: BrowserTabInfo[] };
 type MessageProof = { key: string; nonce: string };
 type PendingCommand = {
@@ -40,17 +42,42 @@ async function json(req: http.IncomingMessage) {
   return { raw, body: JSON.parse(raw || '{}') };
 }
 
+function parseInventoryTabs(profile: Profile, body: any): BrowserTabInfo[] | null {
+  if (!Array.isArray(body?.tabs) || typeof body?.instance !== 'string' || !/^[a-f0-9-]{36}$/.test(body.instance)) {
+    return null;
+  }
+  const tabs: BrowserTabInfo[] = [];
+  for (const tab of body.tabs.slice(0, 400)) {
+    if (!Number.isSafeInteger(tab?.id) || tab.id < 0 || !safeBrowserUrl(tab.url)) continue;
+    tabs.push({
+      id: 'external/' + profile.id + '/' + body.instance + '/' + tab.id,
+      browser: profile.browser,
+      profile: profile.profile,
+      title: String(tab.title || '').slice(0, 300),
+      url: tab.url,
+      ...(tab.active ? { active: true } : {}),
+    });
+  }
+  tabs.sort((a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active)));
+  return tabs;
+}
+
+function tabsFingerprint(tabs: BrowserTabInfo[]) {
+  return tabs.map((t) => `${t.id}\t${t.active ? 1 : 0}\t${t.url}\t${t.title}`).join('\n');
+}
+
 export class BrowserCompanion {
   private server?: http.Server;
   private profiles: Profile[] = [];
   private readonly inventory = new Map<string, Inventory>();
+  private readonly revoked = new Map<string, RevokedProfile>();
   private readonly polling = new Map<string, { res: http.ServerResponse; timer: NodeJS.Timeout; proof: MessageProof }>();
   private readonly pending = new Map<string, PendingCommand>();
   private readonly nonces = new Map<string, number>();
   private pair?: { code: string; expiresAt: number };
   public error?: string;
 
-  constructor(private readonly file: string) {}
+  constructor(private readonly file: string, private readonly onChange?: () => void) {}
 
   async start(port = BROWSER_COMPANION_PORT) {
     try {
@@ -84,6 +111,7 @@ export class BrowserCompanion {
   }
 
   private save(profiles: Profile[]) {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
     fs.writeFileSync(this.file + '.tmp', JSON.stringify(profiles), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(this.file + '.tmp', this.file);
     this.profiles = profiles;
@@ -104,14 +132,33 @@ export class BrowserCompanion {
   }
 
   tabs(): BrowserTabInfo[] {
-    return [...this.inventory].flatMap(([id, current]) => this.isOnline(id) ? current.tabs : []);
+    return [...this.inventory]
+      .flatMap(([id, current]) => this.isOnline(id) ? current.tabs : [])
+      .sort((a, b) => Number(Boolean(b.active)) - Number(Boolean(a.active)));
   }
 
   revoke(id: string) {
+    const target = this.profiles.find((profile) => profile.id === id);
+    if (target) {
+      const now = Date.now();
+      for (const [key, item] of this.revoked) {
+        if (item.expiresAt <= now) this.revoked.delete(key);
+      }
+      if (this.revoked.size >= 64) {
+        const oldest = this.revoked.keys().next().value;
+        if (oldest) this.revoked.delete(oldest);
+      }
+      this.revoked.set(target.id, {
+        origin: target.origin,
+        secretHash: target.secretHash,
+        expiresAt: now + REVOKED_TTL_MS,
+      });
+    }
     this.save(this.profiles.filter((profile) => profile.id !== id));
     this.inventory.delete(id);
-    this.finishPoll(id, 401, { error: '此连接已撤销。' });
+    this.finishPoll(id, 401, { error: '此连接已撤销。', revoked: true });
     this.finishCommand(id, new Error('浏览器连接已撤销。'));
+    this.onChange?.();
   }
 
   private finishPoll(id: string, status: number, response: unknown) {
@@ -145,10 +192,18 @@ export class BrowserCompanion {
     }
     if (this.pending.has(id)) throw new Error('该浏览器正在执行另一条操作。');
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.finishCommand(id, new Error('浏览器响应超时，请先检查目标页再重试。')), 22_000);
+      const timer = setTimeout(() => this.finishCommand(id, new Error('浏览器响应超时，请先检查目标页再重试。')), 24_000);
       this.pending.set(id, { id: crypto.randomUUID(), payload: { ...payload, instance, tabId: Number(nativeId) }, sent: false, timer, resolve, reject });
       this.dispatch(id);
     });
+  }
+
+  private updateInventoryFor(id: string, tabs: BrowserTabInfo[]) {
+    const prev = this.inventory.get(id);
+    const wasOnline = this.isOnline(id);
+    const changed = !wasOnline || !prev || tabsFingerprint(prev.tabs) !== tabsFingerprint(tabs);
+    this.inventory.set(id, { seenAt: Date.now(), tabs });
+    if (changed) this.onChange?.();
   }
 
   private verify(key: string, route: string, auth: string, raw: string): MessageProof | undefined {
@@ -203,14 +258,23 @@ export class BrowserCompanion {
       this.save([...this.profiles, profile]);
       this.pair = undefined;
       reply(res, 200, { credential: profile.id + '.' + secret }, proof);
+      this.onChange?.();
       return;
     }
 
     const token = header.startsWith('Desk ') ? header.slice(5) : '';
     const separator = token.indexOf('.');
-    const id = token.slice(0, separator);
-    const profile = this.profiles.find((item) => item.id === id && item.origin === origin);
-    const proof = profile && this.verify(profile.secretHash, route, token.slice(separator + 1), raw);
+    const id = separator > 0 ? token.slice(0, separator) : '';
+    const profile = id ? this.profiles.find((item) => item.id === id && item.origin === origin) : undefined;
+    if (!profile) {
+      const revoked = id ? this.revoked.get(id) : undefined;
+      const revokedProof = revoked && revoked.origin === origin && revoked.expiresAt > Date.now()
+        ? this.verify(revoked.secretHash, route, token.slice(separator + 1), raw)
+        : undefined;
+      reply(res, 401, { error: '此连接已撤销，请重新配对。', revoked: true }, revokedProof);
+      return;
+    }
+    const proof = this.verify(profile.secretHash, route, token.slice(separator + 1), raw);
     if (!proof) {
       reply(res, 401, { error: '此连接已撤销，请重新配对。' });
       return;
@@ -221,6 +285,8 @@ export class BrowserCompanion {
       return;
     }
     if (req.url === '/result') {
+      const refreshed = body.inventory ? parseInventoryTabs(profile, body.inventory) : null;
+      if (refreshed) this.updateInventoryFor(id, refreshed);
       const command = this.pending.get(id);
       if (command?.sent && command.id === body.id) {
         this.finishCommand(id, typeof body.error === 'string' ? new Error(body.error.slice(0, 800)) : undefined, body.value);
@@ -228,19 +294,12 @@ export class BrowserCompanion {
       reply(res, 200, {}, proof);
       return;
     }
-    if (!Array.isArray(body.tabs) || typeof body.instance !== 'string' || !/^[a-f0-9-]{36}$/.test(body.instance)) {
+    const tabs = parseInventoryTabs(profile, body);
+    if (!tabs) {
       reply(res, 400, { error: '无效的标签页列表。' }, proof);
       return;
     }
-    const tabs: BrowserTabInfo[] = [];
-    for (const tab of body.tabs.slice(0, 400)) {
-      if (!Number.isSafeInteger(tab?.id) || tab.id < 0 || !safeBrowserUrl(tab.url)) continue;
-      tabs.push({
-        id: 'external/' + id + '/' + body.instance + '/' + tab.id, browser: profile.browser, profile: profile.profile,
-        title: String(tab.title || '').slice(0, 300), url: tab.url,
-      });
-    }
-    this.inventory.set(id, { seenAt: Date.now(), tabs });
+    this.updateInventoryFor(id, tabs);
     if (req.url === '/inventory') {
       reply(res, 200, {}, proof);
       return;

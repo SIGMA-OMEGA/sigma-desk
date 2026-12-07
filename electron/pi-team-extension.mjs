@@ -168,6 +168,10 @@ function trimOutput(text) {
   return `${text.slice(0, PER_TASK_CHAR_LIMIT)}\n\n[输出过长，已截断 ${text.length - PER_TASK_CHAR_LIMIT} 字符]`;
 }
 
+function teamUsageDetails(results) {
+  return { agentTeamUsage: results.flatMap((result) => result.usage ?? []) };
+}
+
 async function runTeammate({ role, name, task, cwd, modelSpec, thinkingLevel, signal, onProgress }) {
   const roleKey = String(role || 'worker').toLowerCase();
   const roleDef = BUILTIN_ROLES[roleKey] || BUILTIN_ROLES.worker;
@@ -277,14 +281,23 @@ async function runTeammate({ role, name, task, cwd, modelSpec, thinkingLevel, si
     });
 
     const finalText = extractFinalAssistantText(messages);
+    // Keep the provider-reported usage even when a child did not finish its task.
+    // The child uses --no-session, so only these fields are persisted in the parent.
+    const usage = messages.flatMap((message) => {
+      if (message.role !== 'assistant' || !message.usage || typeof message.provider !== 'string') return [];
+      const model = message.responseModel?.trim() || message.model?.trim();
+      if (!model) return [];
+      return [{ provider: message.provider, model, timestamp: message.timestamp, usage: message.usage }];
+    });
     if (exitCode === -2) {
-      return { role: roleKey, displayName, status: 'aborted', output: '子智能体已中止' };
+      return { role: roleKey, displayName, status: 'aborted', output: '子智能体已中止', usage };
     }
     if (exitCode !== 0 && !finalText) {
       return {
         role: roleKey,
         displayName,
         status: 'failed',
+        usage,
         output: trimOutput(stderr.trim() || `子智能体异常退出 (code=${exitCode}, lastTool=${lastTool})`),
       };
     }
@@ -292,6 +305,7 @@ async function runTeammate({ role, name, task, cwd, modelSpec, thinkingLevel, si
       role: roleKey,
       displayName,
       status: 'completed',
+      usage,
       output: trimOutput(finalText || stderr.trim() || '(已完成)'),
     };
   } finally {
@@ -378,9 +392,15 @@ const AgentTeamSchema = {
 };
 
 export default function agentTeamExtension(pi) {
+  const reportAvailability = (_event, ctx) => {
+    ctx.ui.setStatus('sigma-agent-team', pi.getActiveTools().includes('agent_team') ? 'ready' : 'unavailable');
+  };
+  pi.on('session_start', reportAvailability);
+  pi.on('before_agent_start', reportAvailability);
+
   // Dynamically inform the lead agent about all connected models so it can dispatch multi-model subtasks
   pi.on('before_agent_start', (event, ctx) => {
-    if (!isDynamicModelAllowed()) return;
+    if (!isDynamicModelAllowed() || !pi.getActiveTools().includes('agent_team')) return;
     const connected = listConnectedModels(ctx);
     if (connected.length === 0) return;
 
@@ -446,6 +466,7 @@ export default function agentTeamExtension(pi) {
           outputs.push(res);
           if (res.status !== 'completed') {
             return {
+              details: teamUsageDetails(outputs),
               content: [
                 {
                   type: 'text',
@@ -459,7 +480,7 @@ export default function agentTeamExtension(pi) {
         const summary = outputs
           .map((r, i) => `### 步骤 ${i + 1} · ${r.displayName} (${r.status})\n\n${r.output}`)
           .join('\n\n---\n\n');
-        return { content: [{ type: 'text', text: summary }] };
+        return { content: [{ type: 'text', text: summary }], details: teamUsageDetails(outputs) };
       }
 
       // 2. Parallel mode
@@ -514,6 +535,7 @@ export default function agentTeamExtension(pi) {
           .map((r) => `### [${r.displayName}] (${r.status})\n\n${r.output}`)
           .join('\n\n---\n\n');
         return {
+          details: teamUsageDetails(results),
           content: [
             {
               type: 'text',
@@ -542,6 +564,7 @@ export default function agentTeamExtension(pi) {
         });
         return {
           content: [{ type: 'text', text: `### [${res.displayName}] (${res.status})\n\n${res.output}` }],
+          details: teamUsageDetails([res]),
         };
       }
 
