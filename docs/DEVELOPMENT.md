@@ -66,6 +66,8 @@ npm run dist:win
 2. 在 GitHub Releases 为对应 `v版本号` 建立稳定版草稿，上传**同一次构建**生成的 `Sigma-Desk-*-windows-x64-setup.exe`、其 `.blockmap` 和 `latest.yml`，核对版本后再发布。`npm run dist:win` 只构建文件。GitHub Actions 也只归档构建产物。
 3. `electron/app-updates.ts` 串行处理检查、下载和安装，检查安装包名称与版本，下载校验由 `electron-updater` 执行。开发运行跳过启动检查。确认后若仍有对话或媒体任务运行，应先等待任务结束，再从「帮助 → 检查更新」安装。
 
+应用内检查使用最新稳定版 Release 的版本号和 `latest.yml`。推送源码到 `main` 后，旧安装版要等新版 Release 发布才会检测到更新。
+
 找不到 `latest.yml` 时检查最新稳定版 Release 的附件，未发布的草稿和预览版不会送达稳定版用户。v0.1.0 需先手动覆盖安装一次。当前安装包沿用未签名的发布方式，同时使用 GitHub 发布源和 `latest.yml` 中的 SHA-512 校验下载完整性。
 
 贡献代码前请运行类型检查和测试。提交问题时请附复现步骤，并对日志中的账户、凭证和本地路径脱敏。项目源代码采用 [MIT 许可证](../LICENSE)，第三方组件的许可见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
