@@ -35,7 +35,13 @@ import { useImageContextMenu } from './ImageContextMenu';
 import { dragImage, type LightboxImageItem } from '../image-actions';
 import { groupRunLog, summarizeRunOperations } from '../run-log';
 import { nativeSkillInvocation } from '../skill-activity';
-import type { ToolActivity, UIMessage } from '../types/pi';
+import { DeliverableFileCard } from './DeliverableFileCard';
+import {
+  buildChangedFileStatusMap,
+  rankDeliverableFilesFromMessage,
+  type DeliverableFileItem,
+} from '../file-deliverables';
+import type { GitChangedFile, ToolActivity, UIMessage } from '../types/pi';
 
 interface MessageItemProps {
   message: UIMessage;
@@ -45,6 +51,8 @@ interface MessageItemProps {
   onBranchToNewChat?: (messageTimestamp: number) => void;
   onUndoToMessage?: () => void;
   changedFilesFooter?: React.ReactNode;
+  changedFiles?: GitChangedFile[];
+  projectPath?: string | null;
   skillNames?: string[];
 }
 
@@ -698,6 +706,8 @@ export const MessageItem: React.FC<MessageItemProps> = ({
   onBranchToNewChat,
   onUndoToMessage,
   changedFilesFooter,
+  changedFiles,
+  projectPath,
   skillNames = [],
 }) => {
   const openImageMenu = useImageContextMenu();
@@ -724,8 +734,45 @@ export const MessageItem: React.FC<MessageItemProps> = ({
   const [resolvedLocalImgs, setResolvedLocalImgs] = useState<
     Array<{ dataUrl: string; mimeType: string; filePath: string; fileName: string }>
   >([]);
+  const [verifiedDeliverables, setVerifiedDeliverables] = useState<DeliverableFileItem[]>([]);
   const [liveMs, setLiveMs] = useState<number>(message.durationMs ?? 0);
   const moreRef = useRef<HTMLDivElement>(null);
+
+  const changedFileStatusMap = useMemo(
+    () => buildChangedFileStatusMap(changedFiles, projectPath),
+    [changedFiles, projectPath]
+  );
+
+  const candidateDeliverables = useMemo(() => {
+    if (message.role !== 'assistant' || isStreaming) return [];
+    return rankDeliverableFilesFromMessage(message, changedFiles, projectPath);
+  }, [message.role, isStreaming, message.text, message.tools, changedFiles, projectPath]);
+
+  useEffect(() => {
+    if (candidateDeliverables.length === 0) {
+      setVerifiedDeliverables([]);
+      return;
+    }
+    let cancelled = false;
+    const paths = candidateDeliverables.map((d) => d.filePath);
+    if (!window.piDesktop?.checkFilesExist) {
+      setVerifiedDeliverables(candidateDeliverables.slice(0, 1));
+      return;
+    }
+    void window.piDesktop
+      .checkFilesExist(paths)
+      .then((existMap: Record<string, boolean>) => {
+        if (cancelled) return;
+        const primary = candidateDeliverables.find((item) => Boolean(existMap?.[item.filePath]));
+        setVerifiedDeliverables(primary ? [primary] : []);
+      })
+      .catch(() => {
+        if (!cancelled) setVerifiedDeliverables(candidateDeliverables.slice(0, 1));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [candidateDeliverables]);
 
   const detectedImagePaths = useMemo(() => {
     if (message.role !== 'assistant') return [];
@@ -1167,6 +1214,8 @@ export const MessageItem: React.FC<MessageItemProps> = ({
             return (
               <div key={entry.id} className="steps-commentary">
                 <MarkdownContent
+                  projectPath={projectPath}
+                  changedFileStatusMap={changedFileStatusMap}
                   content={entry.text}
                   onOpenLocalImage={handleOpenLocalImageLink}
                   onOpenImageUrl={(src, alt) => setAdhocLightboxImg({ src, alt })}
@@ -1183,6 +1232,8 @@ export const MessageItem: React.FC<MessageItemProps> = ({
       {isStreaming && message.text ? (
         <div className="steps-commentary">
           <MarkdownContent
+            projectPath={projectPath}
+            changedFileStatusMap={changedFileStatusMap}
             isStreaming={true}
             content={message.text}
             onOpenLocalImage={handleOpenLocalImageLink}
@@ -1215,12 +1266,22 @@ export const MessageItem: React.FC<MessageItemProps> = ({
 
       {!isStreaming && message.text ? (
         <MarkdownContent
+          projectPath={projectPath}
+          changedFileStatusMap={changedFileStatusMap}
           isStreaming={false}
           content={message.text}
           onOpenLocalImage={handleOpenLocalImageLink}
           onOpenImageUrl={(src, alt) => setAdhocLightboxImg({ src, alt })}
         />
       ) : null}
+
+      {!isStreaming && verifiedDeliverables.length > 0 && (
+        <div className="deliverable-files-stack" role="list" aria-label="输出文件">
+          {verifiedDeliverables.map((item) => (
+            <DeliverableFileCard key={item.filePath} item={item} />
+          ))}
+        </div>
+      )}
 
       {/* Soft dotted-grid media generation progress placeholder */}
       {(isGeneratingImage || isGeneratingVideo) &&

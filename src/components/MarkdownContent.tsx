@@ -4,7 +4,16 @@ import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import { dragImage } from '../image-actions';
 import { useImageContextMenu } from './ImageContextMenu';
+import { useFileContextMenu } from './FileContextMenu';
 import { mountMermaidDiagrams } from './mermaid-diagrams';
+import {
+  classifyFileKind,
+  lookupFileChangeStatus,
+  normalizeLocalFilePath,
+  protectLocalFileMarkdownLinks,
+  renderFileKindInlineSvg,
+  type FileChangeStatus,
+} from '../file-deliverables';
 
 marked.setOptions({
   breaks: true,
@@ -29,27 +38,6 @@ function sanitizeHtml(html: string): string {
     .replace(/javascript:/gi, '');
 }
 
-function normalizeLocalFileHref(rawHref: string): string | null {
-  const trimmed = rawHref.trim();
-  if (!trimmed) return null;
-  if (/^file:\/\//i.test(trimmed)) {
-    let p = trimmed.replace(/^file:\/+/i, '');
-    try {
-      p = decodeURIComponent(p);
-    } catch {
-      // keep raw
-    }
-    p = p.replace(/[#?].*$/, '').trim();
-    if (/^[A-Za-z]:/.test(p)) return p;
-    if (p.startsWith('/')) return p.slice(1);
-    return p;
-  }
-  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
-    return trimmed.replace(/[#?].*$/, '').trim();
-  }
-  return null;
-}
-
 function renderLatex(expr: string, displayMode: boolean): string {
   const cleaned = expr.trim();
   if (!cleaned) return '';
@@ -68,20 +56,32 @@ function renderLatex(expr: string, displayMode: boolean): string {
   }
 }
 
-function decorateLinks(html: string): string {
+function decorateLinks(
+  html: string,
+  projectPath?: string | null,
+  changedFileStatusMap?: Map<string, FileChangeStatus> | null
+): string {
   return html.replace(/<a\s+([^>]*?)href="([^"]+)"([^>]*)>([\s\S]*?)<\/a>/gi, (full, pre, href, post, inner) => {
-    const localPath = normalizeLocalFileHref(href);
+    const localPath = normalizeLocalFilePath(href, projectPath);
     if (!localPath) return full;
+    const meta = classifyFileKind(localPath);
     const isImg = IMAGE_EXT_RE.test(localPath);
-    const kindClass = isImg ? 'md-file-link is-image' : 'md-file-link is-file';
-    const iconSvg = isImg
-      ? '<svg class="md-file-link-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>'
-      : '<svg class="md-file-link-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>';
-    return `<a ${pre}href="${href}" class="${kindClass}" data-local-path="${escapeHtml(localPath)}" data-is-image="${isImg ? '1' : '0'}"${post}>${iconSvg}<span>${inner}</span></a>`;
+    const changeStatus = lookupFileChangeStatus(localPath, changedFileStatusMap, projectPath);
+    const statusClass = changeStatus ? ` is-${changeStatus}` : '';
+    const kindClass = `md-file-link kind-${meta.kind}${isImg ? ' is-image' : ' is-file'}${statusClass}`;
+    const iconSvg = renderFileKindInlineSvg(meta.kind);
+    // Strip any native title attribute so our Codex dark path tooltip handles hover cleanly
+    const cleanPre = String(pre || '').replace(/\s+title="[^"]*"/gi, '');
+    const cleanPost = String(post || '').replace(/\s+title="[^"]*"/gi, '');
+    return `<a ${cleanPre}href="${href}" class="${kindClass}" data-local-path="${escapeHtml(localPath)}" data-file-kind="${meta.kind}" data-is-image="${isImg ? '1' : '0'}"${changeStatus ? ` data-change-status="${changeStatus}"` : ''}${cleanPost}>${iconSvg}<span class="md-file-link-text">${inner}</span></a>`;
   });
 }
 
-function renderMarkdownWithMath(raw: string): string {
+function renderMarkdownWithMath(
+  raw: string,
+  projectPath?: string | null,
+  changedFileStatusMap?: Map<string, FileChangeStatus> | null
+): string {
   const codePlaceholders: string[] = [];
   const mathPlaceholders: Array<{ html: string; display: boolean }> = [];
 
@@ -119,11 +119,12 @@ function renderMarkdownWithMath(raw: string): string {
     }
   );
 
-  // 4. Restore code blocks before Markdown parsing
+  // 4. Protect local file Markdown links with spaces/parentheses before restoring code blocks
+  text = protectLocalFileMarkdownLinks(text);
   text = text.replace(/@@PICODE(\d+)@@/g, (_, i: string) => codePlaceholders[Number(i)] ?? '');
 
   // 5. Parse Markdown & sanitize & decorate local file/image links
-  const renderedMd = decorateLinks(sanitizeHtml(marked.parse(text) as string));
+  const renderedMd = decorateLinks(sanitizeHtml(marked.parse(text) as string), projectPath, changedFileStatusMap);
 
   // 6. Hide broken raw <img src="file://..."> tags (since MessageItem renders them cleanly via IPC data URLs!)
   const cleanedImgs = renderedMd.replace(
@@ -146,25 +147,40 @@ function renderMarkdownWithMath(raw: string): string {
 interface MarkdownContentProps {
   content: string;
   isStreaming?: boolean;
+  projectPath?: string | null;
+  changedFileStatusMap?: Map<string, FileChangeStatus> | null;
   onOpenLocalImage?: (filePath: string) => void;
   onOpenImageUrl?: (src: string, alt?: string) => void;
 }
 
 export const MarkdownContent: React.FC<MarkdownContentProps> = React.memo(
-  ({ content, isStreaming, onOpenLocalImage, onOpenImageUrl }) => {
+  ({ content, isStreaming, projectPath, changedFileStatusMap, onOpenLocalImage, onOpenImageUrl }) => {
     const openImageMenu = useImageContextMenu();
+    const fileMenu = useFileContextMenu();
     const bodyRef = useRef<HTMLDivElement>(null);
+    const hoveredLinkRef = useRef<HTMLAnchorElement | null>(null);
+
     const html = useMemo(() => {
       if (!content) return '';
       try {
-        return renderMarkdownWithMath(content);
+        return renderMarkdownWithMath(content, projectPath, changedFileStatusMap);
       } catch {
         return `<p>${escapeHtml(content)}</p>`;
       }
-    }, [content]);
+    }, [content, projectPath, changedFileStatusMap]);
+
     useEffect(() => {
       if (!isStreaming && bodyRef.current) return mountMermaidDiagrams(bodyRef.current);
     }, [html, isStreaming]);
+
+    useEffect(() => {
+      return () => {
+        if (hoveredLinkRef.current) {
+          fileMenu?.hidePathTooltip(hoveredLinkRef.current);
+          hoveredLinkRef.current = null;
+        }
+      };
+    }, [fileMenu]);
 
     const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
       const target = e.target as HTMLElement | null;
@@ -190,13 +206,19 @@ export const MarkdownContent: React.FC<MarkdownContentProps> = React.memo(
       e.preventDefault();
       e.stopPropagation();
 
-      const localPath = linkEl.getAttribute('data-local-path') || normalizeLocalFileHref(rawHref);
+      const localPath =
+        linkEl.getAttribute('data-local-path') || normalizeLocalFilePath(rawHref, projectPath);
       if (localPath) {
+        fileMenu?.hidePathTooltip(linkEl);
         if (IMAGE_EXT_RE.test(localPath) && onOpenLocalImage) {
           onOpenLocalImage(localPath);
           return;
         }
-        void window.piDesktop?.openInExplorer(localPath);
+        if (fileMenu) {
+          fileMenu.openLocalFile(localPath);
+        } else {
+          void window.piDesktop?.openInExplorer(localPath);
+        }
         return;
       }
 
@@ -205,12 +227,48 @@ export const MarkdownContent: React.FC<MarkdownContentProps> = React.memo(
       }
     };
 
+    const handleMouseOver = (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      const linkEl = target?.closest('a.md-file-link[data-local-path]') as HTMLAnchorElement | null;
+      if (linkEl === hoveredLinkRef.current) return;
+      if (hoveredLinkRef.current) {
+        fileMenu?.hidePathTooltip(hoveredLinkRef.current);
+        hoveredLinkRef.current = null;
+      }
+      if (linkEl) {
+        const localPath = linkEl.getAttribute('data-local-path');
+        if (localPath) {
+          hoveredLinkRef.current = linkEl;
+          fileMenu?.showPathTooltip(linkEl, localPath);
+        }
+      }
+    };
+
+    const handleMouseOut = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!hoveredLinkRef.current) return;
+      const related = e.relatedTarget as HTMLElement | null;
+      if (related && hoveredLinkRef.current.contains(related)) return;
+      fileMenu?.hidePathTooltip(hoveredLinkRef.current);
+      hoveredLinkRef.current = null;
+    };
+
     return (
       <div
         ref={bodyRef}
         className="md-prose"
         onClick={handleClick}
+        onMouseOver={handleMouseOver}
+        onMouseOut={handleMouseOut}
         onContextMenu={(event) => {
+          const target = event.target as HTMLElement | null;
+          const fileLinkEl = target?.closest('a.md-file-link[data-local-path]') as HTMLAnchorElement | null;
+          if (fileLinkEl && fileMenu) {
+            const localPath = fileLinkEl.getAttribute('data-local-path');
+            if (localPath) {
+              fileMenu.openFileMenu(event, { filePath: localPath });
+              return;
+            }
+          }
           if (event.target instanceof HTMLImageElement && !event.target.closest('.md-mermaid')) {
             const { src, alt } = event.target;
             openImageMenu?.(event, { src, alt });

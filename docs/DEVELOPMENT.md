@@ -177,6 +177,10 @@ npm run dist:win
 - 编辑单价时切换币种会换算已填单价，空输入无法保存。旧版误存的全零覆盖会回退到可用的原费用，新版显式零费率仍可使用。更新失败时检查默认 CLI 登录、官网连接和提供商的 Base URL。
 - `src/components/UsageAnalyticsView.tsx` 中承接卡片的分组标题（CLI 剩余额度、用量总览、按提供商与模型统计、按项目统计）使用 `.usage-section-title-flat` 去除冗余底线；「用量总览」（`.usage-overview-grid`）采用四张独立纯白圆角卡片（`13px` 圆角、`12px` 间距与细线描边），「CLI 剩余额度与配额窗口」卡片支持长按（约 `160ms`）或抓握右上角隐式手柄拖拽调整顺序，自定义顺序持久化在 `localStorage`（`pi_desk_usage_quota_order_v1`）。
 
+## 聊天交付文件
+
+回复结束后由 src/file-deliverables.ts 从最终回复和本轮文件变更中筛选一份主产出，确认本地文件存在再显示。DeliverableFileCard.tsx 用统一细边框、文件类型图标、文件名和「打开」菜单展示结果。类型保留在副标题，变更颜色用于正文链接。完整路径、打开方式和另存为沿用 FileContextMenu.tsx，文件操作由 Electron 主进程执行。可运行 node --test scripts/file-deliverables.test.mjs 回归路径、类型和主文件选择。
+
 ## 聊天内图片预览
 
 - `src/components/MessageItem.tsx` 合并工具返回的图片和从回复、工具输出中识别的本地图片。本地文件由 `electron/main.ts` 的 `media:read-local-image` 读取。

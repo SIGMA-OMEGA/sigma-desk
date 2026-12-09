@@ -671,6 +671,19 @@ declare global {
       removeProject: (id: string) => Promise<boolean>;
       openInExplorer: (targetPath: string) => Promise<boolean>;
       showInFolder: (targetPath: string) => Promise<boolean>;
+      openWithDialog: (targetPath: string) => Promise<boolean>;
+      saveFileAs: (targetPath: string) => Promise<{
+        ok: boolean;
+        cancelled?: boolean;
+        savedPath?: string;
+        error?: string;
+      }>;
+      copyFileContent: (targetPath: string) => Promise<{
+        ok: boolean;
+        kind?: 'text' | 'image' | 'file' | 'path';
+        error?: string;
+      }>;
+      checkFilesExist: (paths: string[]) => Promise<Record<string, boolean>>;
       showImageInFolder: (source: ImageFileSource) => Promise<boolean>;
       startImageDrag: (source: ImageFileSource) => void;
       downloadImageUrl: (url: string) => Promise<void>;

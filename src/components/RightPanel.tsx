@@ -36,6 +36,7 @@ import type {
 export interface RightPanelHandle {
   openImage: (image: LightboxImageItem) => void;
   openUrl: (url: string, title?: string) => void;
+  openLocalFile: (filePath: string) => void;
 }
 
 interface RightPanelProps {
@@ -313,6 +314,28 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       setTabs((prev) => [...prev, tab]);
       setActiveTabId(tab.id);
       void window.piDesktop?.recordBrowserHistory?.({ url, title: hostTitle }).catch(() => {});
+    },
+    openLocalFile(filePath) {
+      const fileName = filePath.split(/[\\/]/).pop() || filePath;
+      void window.piDesktop
+        ?.readWorkspaceFile(filePath)
+        .then((res) => {
+          if (res && typeof res.content === 'string') {
+            const tab = createNewTab('file', {
+              title: fileName,
+              filePath: fileName,
+              fileFullPath: filePath,
+              fileContent: res.content,
+            });
+            setTabs((prev) => [...prev, tab]);
+            setActiveTabId(tab.id);
+          } else {
+            void window.piDesktop?.openInExplorer(filePath);
+          }
+        })
+        .catch(() => {
+          void window.piDesktop?.openInExplorer(filePath);
+        });
     },
   }), []);
   const [searchInput, setSearchInput] = useState('');

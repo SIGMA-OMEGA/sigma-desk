@@ -7,6 +7,7 @@ import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:c
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   Menu,
@@ -887,6 +888,133 @@ function registerIpcHandlers(): void {
       return true;
     }
     return false;
+  });
+
+  ipcMain.handle('shell:open-with-dialog', async (_, targetPath: string) => {
+    if (!targetPath || !fs.existsSync(targetPath)) return false;
+    if (process.platform === 'win32') {
+      try {
+        const child = spawn('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', path.resolve(targetPath)], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        child.unref();
+        return true;
+      } catch {
+        const err = await shell.openPath(targetPath);
+        return !err;
+      }
+    }
+    const err = await shell.openPath(targetPath);
+    return !err;
+  });
+
+  ipcMain.handle('shell:save-file-as', async (_, targetPath: string) => {
+    try {
+      const resolved = String(targetPath || '').trim();
+      if (!resolved || !fs.existsSync(resolved)) {
+        return { ok: false, error: '源文件不存在' };
+      }
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile()) {
+        return { ok: false, error: '当前路径不是文件' };
+      }
+      const baseName = path.basename(resolved);
+      const ext = path.extname(resolved).replace(/^\./, '');
+      const filters = ext
+        ? [
+            { name: `${ext.toUpperCase()} 文件`, extensions: [ext] },
+            { name: '所有文件', extensions: ['*'] },
+          ]
+        : [{ name: '所有文件', extensions: ['*'] }];
+      const saveOpts = {
+        title: '另存为',
+        defaultPath: path.join(app.getPath('downloads'), baseName),
+        filters,
+      };
+      const res = mainWindow
+        ? await dialog.showSaveDialog(mainWindow, saveOpts)
+        : await dialog.showSaveDialog(saveOpts);
+      if (res.canceled || !res.filePath) {
+        return { ok: false, cancelled: true };
+      }
+      await fs.promises.copyFile(resolved, res.filePath);
+      return { ok: true, savedPath: res.filePath };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || '另存为失败' };
+    }
+  });
+
+  ipcMain.handle('shell:copy-file-content', async (_, targetPath: string) => {
+    try {
+      const resolved = String(targetPath || '').trim();
+      if (!resolved || !fs.existsSync(resolved)) {
+        return { ok: false, error: '文件不存在' };
+      }
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile()) {
+        clipboard.writeText(resolved);
+        return { ok: true, kind: 'path' as const };
+      }
+      const ext = path.extname(resolved).toLowerCase();
+      if (['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'].includes(ext)) {
+        const img = nativeImage.createFromPath(resolved);
+        if (!img.isEmpty()) {
+          clipboard.writeImage(img);
+          return { ok: true, kind: 'image' as const };
+        }
+      }
+      const maxTextBytes = 2 * 1024 * 1024;
+      if (stat.size <= maxTextBytes) {
+        const buf = await fs.promises.readFile(resolved);
+        const probeLen = Math.min(buf.length, 4096);
+        let isBinary = false;
+        for (let i = 0; i < probeLen; i += 1) {
+          if (buf[i] === 0) {
+            isBinary = true;
+            break;
+          }
+        }
+        if (!isBinary) {
+          clipboard.writeText(buf.toString('utf8'));
+          return { ok: true, kind: 'text' as const };
+        }
+      }
+      // Binary file (Excel, PowerPoint, PDF, ZIP, etc.): on Windows copy as file object for Ctrl+V
+      if (process.platform === 'win32') {
+        const escaped = path.resolve(resolved).replace(/'/g, "''");
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-Command', `Set-Clipboard -LiteralPath '${escaped}'`],
+            { windowsHide: true, stdio: 'ignore' }
+          );
+          child.once('error', reject);
+          child.once('close', (code) => (code === 0 ? resolve() : reject(new Error(`exit ${code}`))));
+        });
+        return { ok: true, kind: 'file' as const };
+      }
+      clipboard.writeText(resolved);
+      return { ok: true, kind: 'path' as const };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || '复制文件内容失败' };
+    }
+  });
+
+  ipcMain.handle('shell:check-files-exist', (_, paths: string[]) => {
+    const out: Record<string, boolean> = {};
+    if (!Array.isArray(paths)) return out;
+    for (const raw of paths.slice(0, 60)) {
+      const p = String(raw || '').trim();
+      if (!p) continue;
+      try {
+        out[p] = fs.existsSync(p) && fs.statSync(p).isFile();
+      } catch {
+        out[p] = false;
+      }
+    }
+    return out;
   });
 
   ipcMain.handle('media:show-image-in-folder', (_, source: ImageFileSource) => {

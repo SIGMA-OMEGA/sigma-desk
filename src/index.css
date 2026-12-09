@@ -2834,14 +2834,287 @@ textarea {
   vertical-align: baseline;
   transition: background 0.12s ease, color 0.12s ease;
 }
+.md-prose a.md-file-link .md-file-link-text {
+  text-decoration: none;
+}
 .md-prose a.md-file-link:hover {
   background: rgba(9, 105, 218, 0.08);
   color: #0550ae;
   text-decoration: none;
 }
+.md-prose a.md-file-link:hover .md-file-link-text {
+  text-decoration: underline dashed;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.2px;
+}
+.md-prose a.md-file-link.is-added {
+  color: #059669;
+}
+.md-prose a.md-file-link.is-added:hover {
+  background: rgba(16, 185, 129, 0.1);
+  color: #047857;
+}
+.md-prose a.md-file-link.is-modified {
+  color: #c26a0a;
+}
+.md-prose a.md-file-link.is-modified:hover {
+  background: rgba(245, 158, 11, 0.12);
+  color: #9a5205;
+}
+.md-prose a.md-file-link.is-deleted {
+  color: #dc2626;
+  text-decoration: line-through;
+}
+[data-theme='dark'] .md-prose a.md-file-link {
+  color: #60a5fa;
+}
+[data-theme='dark'] .md-prose a.md-file-link:hover {
+  background: rgba(96, 165, 250, 0.14);
+  color: #93c5fd;
+}
+[data-theme='dark'] .md-prose a.md-file-link.is-added {
+  color: #34d399;
+}
+[data-theme='dark'] .md-prose a.md-file-link.is-added:hover {
+  background: rgba(52, 211, 153, 0.14);
+  color: #6ee7b7;
+}
+[data-theme='dark'] .md-prose a.md-file-link.is-modified {
+  color: #fbbf24;
+}
+[data-theme='dark'] .md-prose a.md-file-link.is-modified:hover {
+  background: rgba(251, 191, 36, 0.14);
+  color: #fde68a;
+}
 .md-prose a.md-file-link .md-file-link-ico {
   flex-shrink: 0;
   transform: translateY(1.5px);
+}
+
+/* Chat deliverables */
+.deliverable-files-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  margin-top: 2px;
+}
+
+.deliverable-file-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+}
+
+.deliverable-file-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  font-family: inherit;
+  border-radius: 8px;
+}
+
+.deliverable-file-icon-tile {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.deliverable-file-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.deliverable-file-name {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--text-primary);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.deliverable-file-type {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.3;
+}
+
+.deliverable-file-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 8px 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease;
+}
+
+.deliverable-file-open-btn svg {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.deliverable-file-open-btn:hover {
+  background: var(--bg-hover);
+}
+
+.deliverable-file-main:focus-visible,
+.deliverable-file-open-btn:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .deliverable-file-open-btn {
+    transition: none;
+  }
+}
+
+/* Codex-Style Dark Hover Full-Path Tooltip (Image 2) */
+.file-path-tooltip {
+  position: fixed;
+  z-index: 2600;
+  max-width: min(440px, calc(100vw - 24px));
+  padding: 8px 13px;
+  border-radius: 10px;
+  background: #1b1d23;
+  color: #f8fafc;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-align: center;
+  word-break: break-all;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+  user-select: none;
+}
+
+[data-theme='dark'] .file-path-tooltip {
+  background: #0f1116;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+/* Codex-Style File Right-Click Context Menu & Cascading Submenu (Images 3 & 4) */
+.file-context-menu,
+.file-context-submenu {
+  position: fixed;
+  z-index: 2400;
+  min-width: 212px;
+  padding: 6px;
+  border-radius: 13px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.file-context-submenu-wrap {
+  position: relative;
+}
+
+.file-context-submenu {
+  position: absolute;
+  top: -6px;
+  min-width: 184px;
+}
+
+.file-context-submenu.side-right {
+  left: calc(100% + 6px);
+}
+
+.file-context-submenu.side-left {
+  right: calc(100% + 6px);
+}
+
+.file-context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.1s ease;
+}
+
+.file-context-menu-item:hover,
+.file-context-menu-item.is-open,
+.file-context-menu-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.file-context-menu-icon-slot {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.file-menu-app-icon {
+  display: block;
+}
+
+.file-context-menu-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.file-context-menu-chevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.file-context-menu-divider {
+  height: 1px;
+  margin: 5px 6px;
+  background: var(--border-hairline);
 }
 
 /* Assistant Turn (No heavy bubble - clean editorial style) */

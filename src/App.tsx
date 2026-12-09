@@ -7,6 +7,7 @@ import { ChatView } from './components/ChatView';
 import { SideChat } from './components/SideChat';
 import { RightPanel, type RightPanelHandle } from './components/RightPanel';
 import { ImageContextMenu } from './components/ImageContextMenu';
+import { FileContextMenu } from './components/FileContextMenu';
 import { SettingsSidebar, type CodexSettingsTab } from './components/SettingsSidebar';
 import { ExtensionsSidebar } from './components/ExtensionsSidebar';
 import { SettingsView } from './components/SettingsView';
@@ -3098,6 +3099,15 @@ export const App: React.FC = () => {
       }}
       onNotify={showToast}
     >
+    <FileContextMenu
+      onOpenFileInPanel={(filePath) => {
+        setSideChat(null);
+        rightPanelRef.current?.openLocalFile(filePath);
+        setRightPanelTab('newtab');
+        setRightPanelOpen(true);
+      }}
+      onNotify={showToast}
+    >
     <div className="app-shell">
       <TitleBar
         sidebarOpen={sidebarOpen}
@@ -3716,6 +3726,7 @@ export const App: React.FC = () => {
 
       {toast && <div className="toast-banner">{toast}</div>}
     </div>
+    </FileContextMenu>
     </ImageContextMenu>
   );
 };

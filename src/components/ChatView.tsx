@@ -716,6 +716,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     onCopy={onCopyText}
                     onBranchToNewChat={onBranchToNewChat}
                     skillNames={skillNames}
+                    projectPath={project?.path}
+                    changedFiles={record?.files ?? (showGitFallback ? gitReviewFiles : undefined)}
                     onUndoToMessage={
                       msg.role === 'user' && onRequestUndoMessage
                         ? () => onRequestUndoMessage(msgIdx, currentUserOrd)
