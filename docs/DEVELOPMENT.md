@@ -179,7 +179,7 @@ npm run dist:win
 
 ## 聊天交付文件
 
-回复结束后由 src/file-deliverables.ts 从最终回复和本轮文件变更中筛选一份主产出，确认本地文件存在再显示。DeliverableFileCard.tsx 用统一细边框、文件类型图标、文件名和「打开」菜单展示结果。类型保留在副标题，变更颜色用于正文链接。完整路径、打开方式和另存为沿用 FileContextMenu.tsx，文件操作由 Electron 主进程执行。可运行 node --test scripts/file-deliverables.test.mjs 回归路径、类型和主文件选择。
+自 0.1.6 起，回复结束后由 src/file-deliverables.ts 从最终回复和本轮文件变更中筛选一份主产出，确认本地文件存在再显示。DeliverableFileCard.tsx 用统一细边框、文件类型图标、文件名和「打开」菜单展示结果。类型保留在副标题，变更颜色用于正文链接。完整路径、打开方式和另存为沿用 FileContextMenu.tsx，文件操作由 Electron 主进程执行。可运行 node --test scripts/file-deliverables.test.mjs 回归路径、类型和主文件选择。
 
 ## 聊天内图片预览
 
