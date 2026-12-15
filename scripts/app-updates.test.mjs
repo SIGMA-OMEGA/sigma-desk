@@ -9,12 +9,14 @@ const { outputFiles } = await build({
   write: false,
   platform: 'node',
   format: 'esm',
+  bundle: true,
 });
 const { AppUpdates } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`);
 
 function fixture(answers = []) {
   const calls = [];
   const prompts = [];
+  const versions = [];
   let busy = false;
   const info = {
     version: '0.1.2',
@@ -26,12 +28,24 @@ function fixture(answers = []) {
     quitAndInstall(...args) { calls.push(args); },
   });
   const updates = new AppUpdates(updater, {
+    onVersion: version => versions.push(version),
     async show(prompt) { prompts.push(prompt); return answers.shift() ?? false; },
     showProgress(fraction) { calls.push(fraction); },
     hasActiveWork: () => busy,
   });
-  return { calls, prompts, updater, updates, info, setBusy: (value) => { busy = value; } };
+  return { calls, prompts, updater, updates, info, versions, setBusy: (value) => { busy = value; } };
 }
+
+test('validated version stays available after deferral and clears on a negative check', async () => {
+  const { updater, updates, versions } = fixture();
+  assert.equal(updates.availableVersion, null);
+  await updates.check();
+  assert.equal(updates.availableVersion, '0.1.2');
+  updater.checkForUpdates = async () => ({ isUpdateAvailable: false });
+  await updates.check();
+  assert.deepEqual(versions, ['0.1.2', null]);
+  assert.equal(updates.availableVersion, null);
+});
 
 test('checks once on concurrent requests and waits for download consent', async () => {
   const { updater, updates, calls, prompts } = fixture();
@@ -71,6 +85,7 @@ test('rejects external installer references and never downloads them', async (t)
   const { info, updates, calls, prompts } = fixture([true, true]);
   info.files[0].url = 'https://example.invalid/installer.exe';
   await updates.check(true);
+  assert.equal(updates.availableVersion, null);
   assert.deepEqual(calls, ['check']);
   assert.equal(prompts[0].type, 'warning');
 });

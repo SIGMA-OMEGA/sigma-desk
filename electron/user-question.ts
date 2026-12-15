@@ -1,23 +1,48 @@
 import type { UserQuestion } from './types';
 
+const RECOMMENDED_LABEL_RE =
+  /^(?:[（(【\[]\s*(?:推荐|recommended)\s*[）)】\]]\s*)|(?:\s*[（(【\[]\s*(?:推荐|recommended)\s*[）)】\]])$/i;
+
+const QUESTION_NUMBER_PREFIX_RE =
+  /^\s*(?:第\s*\d+\s*题[：:、.\s]*|[（(]\s*\d+\s*[)）]\s*|\d+\s*[)）]\s*|\d+\s*、\s*|\d+[.．]\s+)/;
+
+export function stripQuestionNumberPrefix(raw: string): string {
+  const cleaned = raw.trim().replace(QUESTION_NUMBER_PREFIX_RE, '').trim();
+  return cleaned || raw.trim();
+}
+
 export function normalizeUserQuestions(raw: unknown): UserQuestion[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const questions: UserQuestion[] = [];
   for (const entry of raw) {
     if (typeof entry?.id !== 'string' || typeof entry?.question !== 'string' || !entry.question.trim() || seen.has(entry.id)) continue;
-    const options: UserQuestion['options'] = Array.isArray(entry.options)
-      ? entry.options.filter((option: any) => typeof option?.label === 'string' && option.label.trim())
-          .map((option: any) => ({
-            label: option.label.trim(),
-            ...(typeof option.description === 'string' ? { description: option.description } : {}),
-          }))
+    const rawOptions: UserQuestion['options'] = Array.isArray(entry.options)
+      ? entry.options
+          .filter((option: any) => typeof option?.label === 'string' && option.label.trim())
+          .map((option: any) => {
+            const label = option.label.trim();
+            const isRec = option.recommended === true || RECOMMENDED_LABEL_RE.test(label);
+            return {
+              label,
+              ...(typeof option.description === 'string' ? { description: option.description } : {}),
+              ...(isRec ? { recommended: true } : {}),
+            };
+          })
       : [];
+    const recIdx = rawOptions.findIndex((opt) => opt.recommended);
+    const options: UserQuestion['options'] = rawOptions.map((opt, idx) =>
+      idx === recIdx ? opt : { label: opt.label, ...(opt.description !== undefined ? { description: opt.description } : {}) }
+    );
+    if (recIdx > 0) {
+      const [recOption] = options.splice(recIdx, 1);
+      options.unshift(recOption);
+    }
     seen.add(entry.id);
     questions.push({
       id: entry.id,
       header: typeof entry.header === 'string' ? entry.header : undefined,
-      question: entry.question.trim(),
+      question: stripQuestionNumberPrefix(entry.question),
       options,
       allowCustom: entry.isOther === true || !options.length,
       secret: entry.isSecret === true,

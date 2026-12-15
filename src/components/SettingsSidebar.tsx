@@ -14,6 +14,7 @@ import {
   Download,
   Archive,
   HardDrive,
+  FileText,
   ArrowUpRight,
   X,
 } from 'lucide-react';
@@ -31,6 +32,7 @@ export type CodexSettingsTab =
   | 'shortcuts'
   | 'import'
   | 'archived'
+  | 'diagnostics'
   | 'storage';
 
 interface SettingsSidebarProps {
@@ -122,13 +124,13 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
         {
           id: 'config',
           label: '配置',
-          keywords: '配置 路径 system prompt mcp extensions agents',
+          keywords: '配置 路径 本地模型 自动识别 发现模型 公司服务器 局域网 端口 Ollama LM Studio llama.cpp vLLM KoboldCpp Xinference SGLang system prompt mcp extensions agents',
           icon: SlidersHorizontal,
         },
         {
           id: 'personalization',
           label: '个性化',
-          keywords: '个性化 系统提示词 回复 风格 习惯 记忆 memory',
+          keywords: '个性化 系统提示词 回复 风格 习惯 记忆 memory 自动压缩 增强压缩 上下文 分段摘要',
           icon: Palette,
         },
         {
@@ -148,6 +150,12 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
     {
       title: '数据与隐私',
       items: [
+        {
+          id: 'diagnostics',
+          label: '诊断日志',
+          keywords: '日志 log 诊断 反馈 报错 检测 导出 故障',
+          icon: FileText,
+        },
         {
           id: 'import',
           label: '导入',

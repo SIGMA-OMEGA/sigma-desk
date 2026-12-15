@@ -20,6 +20,7 @@ fs.copyFileSync(
   path.resolve('electron/pi-team-extension.mjs'),
   path.join(outdir, 'pi-team-extension.mjs')
 );
+fs.copyFileSync(path.resolve('electron/pi-history-compaction.mjs'), path.join(outdir, 'pi-history-compaction.mjs'));
 fs.copyFileSync(
   path.resolve('electron/pi-desk-core-extension.mjs'),
   path.join(outdir, 'pi-desk-core-extension.mjs')

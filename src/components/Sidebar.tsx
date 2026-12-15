@@ -71,6 +71,7 @@ interface SidebarProps {
   activeSection: ActiveNavSection;
   streamingThreadIds: Set<string>;
   completedThreadIds?: ReadonlySet<string>;
+  missingProjectIds?: ReadonlySet<string>;
   enabledPluginCount: number;
   renameRequest?: { threadId: string; nonce: number } | null;
   searchRequested: boolean;
@@ -160,6 +161,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeSection,
   streamingThreadIds,
   completedThreadIds,
+  missingProjectIds,
   enabledPluginCount,
   renameRequest = null,
   searchRequested,
@@ -561,6 +563,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const renderProjectGroup = (project: ProjectItem) => {
     const projThreads = filteredThreadsByProject.get(project.id) ?? [];
     const isCollapsed = Boolean(collapsedProjects[project.id]);
+    const isMissing = Boolean(missingProjectIds?.has(project.id));
     const isSelectedProject =
       activeSection === 'chat' && isDraftNewChat && draftProjectId === project.id;
     const showAll = Boolean(expandedLimits[project.id]) || Boolean(searchQuery.trim());
@@ -571,13 +574,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
       contextMenu?.kind === 'project' && contextMenu.project.id === project.id;
 
     return (
-      <div className="project-group" key={project.id}>
+      <div className={`project-group ${isMissing ? 'is-missing' : ''}`} key={project.id}>
         <div
           className={`project-row ${isSelectedProject ? 'active' : ''} ${
             isProjectMenuOpen ? 'menu-open' : ''
-          }`}
+          } ${isMissing ? 'is-missing' : ''}`}
           onClick={() => {
             if (projThreads.length === 0) {
+              if (isMissing) {
+                onNotify('该项目的本地文件夹已被删除或移动，可点击右侧「…」更改目录或移除项目');
+                return;
+              }
               setCollapsedProjects((prev) => ({ ...prev, [project.id]: false }));
               onCreateThread(project.id);
             } else {
@@ -595,24 +602,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
               y: e.clientY,
             });
           }}
-          title={project.path}
+          title={isMissing ? undefined : project.path}
         >
-          <div className="project-row-left">
-            {!isCollapsed && projThreads.length > 0 ? (
-              <FolderOpen
-                size={14}
-                strokeWidth={1.75}
-                className="project-folder-icon is-open"
-              />
-            ) : (
-              <Folder
-                size={14}
-                strokeWidth={1.75}
-                className="project-folder-icon"
-              />
-            )}
-            <span className="project-name">{project.name}</span>
-          </div>
+          <CodexTooltip
+            label={`本地文件夹已删除或移动：${project.path}`}
+            placement="right"
+            disabled={!isMissing}
+          >
+            <div className="project-row-left">
+              {!isCollapsed && projThreads.length > 0 ? (
+                <FolderOpen
+                  size={14}
+                  strokeWidth={1.75}
+                  className="project-folder-icon is-open"
+                />
+              ) : (
+                <Folder
+                  size={14}
+                  strokeWidth={1.75}
+                  className="project-folder-icon"
+                />
+              )}
+              <span className="project-name">{project.name}</span>
+            </div>
+          </CodexTooltip>
 
           <div className="project-row-actions" onClick={(e) => e.stopPropagation()}>
             <CodexTooltip label="更多操作" placement="bottom" disabled={isProjectMenuOpen}>
@@ -638,10 +651,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <MoreVertical size={13} strokeWidth={1.9} />
               </button>
             </CodexTooltip>
-            <CodexTooltip label="新建对话" placement="bottom">
+            <CodexTooltip
+              label={isMissing ? '本地文件夹已删除，无法新建对话' : '新建对话'}
+              placement="bottom"
+            >
               <button
                 type="button"
                 className="icon-btn-sm project-action-btn"
+                disabled={isMissing}
                 onClick={() => onCreateThread(project.id)}
               >
                 <Plus size={14} strokeWidth={1.9} />
@@ -1186,11 +1203,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       </span>
                     </button>
                   </>
-                ) : (
+                ) : (() => {
+                  const projectIsMissing = Boolean(missingProjectIds?.has(contextMenu.project.id));
+                  return (
                   <>
+                    {projectIsMissing && (
+                      <div className="sidebar-context-missing-note">
+                        本地文件夹已删除或移动
+                      </div>
+                    )}
                     <button
                       type="button"
                       className="sidebar-context-item"
+                      disabled={projectIsMissing}
                       onMouseEnter={() => setOpenInSubmenuOpen(false)}
                       onClick={() => {
                         const id = contextMenu.project.id;
@@ -1226,7 +1251,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
                     <div className="sidebar-context-divider" />
 
-                    {(() => {
+                    {!projectIsMissing && (() => {
                       const baseName = contextMenu.project.path
                         .replace(/[\\/]+$/, '')
                         .split(/[\\/]/)
@@ -1272,24 +1297,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       </span>
                     </button>
 
-                    <button
-                      type="button"
-                      className="sidebar-context-item"
-                      disabled={pendingGitProjects.has(contextMenu.project.id)}
-                      onMouseEnter={() => setOpenInSubmenuOpen(false)}
-                      onClick={() => {
-                        const project = contextMenu.project;
-                        closeContextMenu();
-                        onToggleProjectGit(project.id, !project.gitEnabled);
-                      }}
-                    >
-                      <span className="sidebar-context-item-left">
-                        <GitBranch size={15} strokeWidth={1.75} />
-                        <span>{pendingGitProjects.has(contextMenu.project.id) ? '正在设置 Git…' : contextMenu.project.gitEnabled ? '停用 Git' : '启用 Git'}</span>
-                      </span>
-                    </button>
+                    {!projectIsMissing && (
+                      <>
+                        <button
+                          type="button"
+                          className="sidebar-context-item"
+                          disabled={pendingGitProjects.has(contextMenu.project.id)}
+                          onMouseEnter={() => setOpenInSubmenuOpen(false)}
+                          onClick={() => {
+                            const project = contextMenu.project;
+                            closeContextMenu();
+                            onToggleProjectGit(project.id, !project.gitEnabled);
+                          }}
+                        >
+                          <span className="sidebar-context-item-left">
+                            <GitBranch size={15} strokeWidth={1.75} />
+                            <span>{pendingGitProjects.has(contextMenu.project.id) ? '正在设置 Git…' : contextMenu.project.gitEnabled ? '停用 Git' : '启用 Git'}</span>
+                          </span>
+                        </button>
 
-                    {renderOpenInSubmenu(contextMenu.project.path)}
+                        {renderOpenInSubmenu(contextMenu.project.path)}
+                      </>
+                    )}
 
                     <div className="sidebar-context-divider" />
 
@@ -1309,7 +1338,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       </span>
                     </button>
                   </>
-                )}
+                  );
+                })()}
               </div>
             );
           })(),

@@ -5,7 +5,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { shell } from 'electron';
 import { DEFAULT_CLI_PROVIDERS, type AppStore } from './store';
-import { resolvePiLaunchSpec } from './pi-rpc';
+import { PI_CLI_NOT_FOUND, resolvePiLaunchSpec } from './pi-launch';
+import { diagnosticReason } from './diagnostics';
 import type {
   CatalogLocalDetection,
   CliEngineInfo,
@@ -801,11 +802,13 @@ function findExecutableInPathAsync(name: string): Promise<string | null> {
   });
 }
 
+const CLI_DETECTION_TIMEOUT = '检测超时，请检查 CLI 后重试。';
+
 function runQuickCommandAsync(
   spec: CliLaunchSpec,
   args: string[],
   timeoutMs = 3500
-): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> {
+): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string; timedOut?: boolean }> {
   if (!spec.command) {
     return Promise.resolve({ ok: false, stdout: '', stderr: '', error: '未配置可执行命令' });
   }
@@ -828,6 +831,7 @@ function runQuickCommandAsync(
             stdout: String(stdout || '').trim(),
             stderr: String(stderr || '').trim(),
             error: err.message || String(err),
+            timedOut: err.killed,
           });
           return;
         }
@@ -911,13 +915,14 @@ function checkPiAuthStatus(): {
   return {
     loggedIn: false,
     authState: 'unauthenticated',
-    detail: '请在「模型 / 认证 / OAuth 登录」配置凭据',
+    detail: 'Pi CLI 已安装。未发现已保存的模型凭据，可运行 pi 后输入 /login，或在「配置」中填写 API Key。',
   };
 }
 
 async function checkCodexAuthStatusAsync(
   spec: CliLaunchSpec,
-  installed: boolean
+  installed: boolean,
+  hasSavedApiKey = false,
 ): Promise<{ loggedIn: boolean; authState: CliEngineInfo['authState']; detail: string }> {
   if (!installed) {
     return {
@@ -926,41 +931,29 @@ async function checkCodexAuthStatusAsync(
       detail: '未安装，点击「一键安装」安装 @openai/codex',
     };
   }
-  const codexAuth = path.join(os.homedir(), '.codex', 'auth.json');
-  if (fs.existsSync(codexAuth)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(codexAuth, 'utf-8'));
-      if (parsed?.tokens || parsed?.OPENAI_API_KEY || parsed?.access_token) {
-        return {
-          loggedIn: true,
-          authState: 'authenticated',
-          detail: '已认证 · ~/.codex/auth.json',
-        };
-      }
-    } catch {
-      // ignore
-    }
+  const statusRes = await runQuickCommandAsync(spec, ['login', 'status'], 3000);
+  const output = stripAnsiCodes(`${statusRes.stdout}\n${statusRes.stderr}`);
+  if (hasSavedApiKey ||
+      (statusRes.ok && /^(?:API key configured\b|Logged in using (?:an )?API key\b)/im.test(output))) {
+    return { loggedIn: false, authState: 'unchecked', detail: 'API Key 已配置 · 请求时验证' };
+  }
+  if (statusRes.ok && /^Logged in using\b/im.test(output)) {
+    return {
+      loggedIn: true,
+      authState: 'authenticated',
+      detail: 'CLI 已登录 · 可测试服务连接',
+    };
   }
   if (process.env.OPENAI_API_KEY?.trim()) {
-    return {
-      loggedIn: true,
-      authState: 'authenticated',
-      detail: '已认证 · OPENAI_API_KEY',
-    };
+    return { loggedIn: false, authState: 'unchecked', detail: 'API Key 已配置 · 请求时验证' };
   }
-  const statusRes = await runQuickCommandAsync(spec, ['login', 'status'], 3000);
-  const combined = `${statusRes.stdout} ${statusRes.stderr}`.trim();
-  if (statusRes.ok && combined && !/not logged in|logged out/i.test(combined)) {
-    return {
-      loggedIn: true,
-      authState: 'authenticated',
-      detail: `已认证 · ${combined.split(/\r?\n/)[0].slice(0, 80)}`,
-    };
+  if (/^Not logged in\s*$/im.test(output)) {
+    return { loggedIn: false, authState: 'unauthenticated', detail: '未登录 · 请在 Codex 中登录' };
   }
   return {
     loggedIn: false,
     authState: 'unchecked',
-    detail: '已安装 · 未检查登录状态，可点击「登录账号」执行 codex login',
+    detail: '无法确认 Codex 登录状态 · 请检查本机凭据或重新登录',
   };
 }
 
@@ -1086,9 +1079,14 @@ async function checkSingleProviderAsync(
   if (provider.protocol === 'pi-rpc') {
     const customPath = provider.binaryPath?.trim() || settings.piBinaryPath?.trim() || '';
     const piSpec = resolvePiLaunchSpec(customPath);
-    const ver = await runQuickCommandAsync(piSpec, ['--version'], 3500);
+    const ver = piSpec.missing
+      ? { ok: false, stdout: '', stderr: '', error: PI_CLI_NOT_FOUND, timedOut: false }
+      : await runQuickCommandAsync(piSpec, ['--version'], 8000);
+    if (ver.timedOut) throw new Error(CLI_DETECTION_TIMEOUT);
     const installed = ver.ok && Boolean(ver.stdout);
-    const piAuth = checkPiAuthStatus();
+    const failure = installed ? undefined : diagnosticReason(ver.stderr || ver.error);
+    const detectionFailed = !installed && (Boolean(piSpec.prefixArgs[0]) || failure !== 'missing_command');
+    const piAuth = installed ? checkPiAuthStatus() : undefined;
     return {
       engine: provider.id,
       presetId: provider.presetId,
@@ -1099,9 +1097,9 @@ async function checkSingleProviderAsync(
       installed,
       version: installed ? ver.stdout.split(/\r?\n/)[0].trim() : null,
       resolvedPath: installed ? piSpec.prefixArgs[0] ?? piSpec.command : null,
-      loggedIn: piAuth.loggedIn,
-      authState: installed ? piAuth.authState : 'not_installed',
-      authDetail: installed ? piAuth.detail : '未检测到 pi CLI',
+      loggedIn: piAuth?.loggedIn ?? false,
+      authState: piAuth?.authState ?? (detectionFailed ? 'unchecked' : 'not_installed'),
+      authDetail: piAuth?.detail ?? (detectionFailed ? 'Pi CLI 启动失败，请检查 Node.js 版本或查看诊断日志。' : PI_CLI_NOT_FOUND),
       loginModes: preset.loginModes,
       apiKeyEnvVar: preset.apiKeyEnvVar,
       hasSavedApiKey: Boolean(provider.apiKey?.trim()),
@@ -1112,6 +1110,8 @@ async function checkSingleProviderAsync(
       args: provider.args ?? preset.defaultArgs,
       builtIn: Boolean(provider.builtIn),
       error: installed ? undefined : ver.error || '无法检测到 pi CLI',
+      detectionFailed: detectionFailed || undefined,
+      diagnosticReason: failure === 'unknown' ? 'process_error' : failure,
     };
   }
 
@@ -1119,7 +1119,9 @@ async function checkSingleProviderAsync(
     const customPath = provider.binaryPath?.trim() || settings.codexBinaryPath?.trim() || '';
     const codexSpec = resolveCodexLaunchSpec(customPath);
     const ver = await runQuickCommandAsync(codexSpec, ['--version'], 3500);
+    if (ver.timedOut) throw new Error(CLI_DETECTION_TIMEOUT);
     const installed = ver.ok && Boolean(ver.stdout);
+    const failure = installed ? undefined : diagnosticReason(ver.stderr || ver.error);
     const versionStr = installed
       ? ver.stdout
           .split(/\r?\n/)
@@ -1127,13 +1129,7 @@ async function checkSingleProviderAsync(
           ?.trim() || ver.stdout.split(/\r?\n/)[0]
       : null;
     const hasApiKey = Boolean(provider.apiKey?.trim());
-    const auth = hasApiKey
-      ? {
-          loggedIn: true,
-          authState: 'authenticated' as const,
-          detail: `已认证 · API Key (${preset.apiKeyEnvVar})`,
-        }
-      : await checkCodexAuthStatusAsync(codexSpec, installed);
+    const auth = await checkCodexAuthStatusAsync(codexSpec, installed, hasApiKey);
     return {
       engine: provider.id,
       presetId: provider.presetId,
@@ -1157,6 +1153,7 @@ async function checkSingleProviderAsync(
       args: provider.args ?? preset.defaultArgs,
       builtIn: Boolean(provider.builtIn),
       error: installed ? undefined : ver.stderr || ver.error || '未检测到 codex CLI',
+      diagnosticReason: failure === 'unknown' ? 'process_error' : failure,
     };
   }
 
@@ -1221,6 +1218,7 @@ async function checkSingleProviderAsync(
 
   if (binaryExists && probeSpec.command) {
     const ver = await runQuickCommandAsync(probeSpec, ['--version'], 3000);
+    if (ver.timedOut) throw new Error(CLI_DETECTION_TIMEOUT);
     installed = true;
     if (ver.ok && ver.stdout) {
       versionStr = ver.stdout.split(/\r?\n/)[0].slice(0, 48);
@@ -1294,6 +1292,7 @@ async function checkSingleProviderAsync(
     args: provider.args ?? preset.defaultArgs,
     builtIn: Boolean(provider.builtIn),
     error: installed ? undefined : errText,
+    diagnosticReason: installed ? undefined : probeSpec.command ? 'missing_command' : 'invalid_config',
   };
 }
 
@@ -1301,7 +1300,47 @@ export async function checkAllCliEngines(
   store: AppStore
 ): Promise<{ hostname: string; checkedAt: number; engines: CliEngineInfo[] }> {
   const providers = getConfiguredProviders(store);
-  const engines = await Promise.all(providers.map((p) => checkSingleProviderAsync(p, store)));
+  const engines = await Promise.all(providers.map(async (provider): Promise<CliEngineInfo> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        checkSingleProviderAsync(provider, store),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(CLI_DETECTION_TIMEOUT)), 12_000);
+        }),
+      ]);
+    } catch (error: unknown) {
+      const preset = CLI_PROVIDER_CATALOG[provider.presetId] ?? CLI_PROVIDER_CATALOG['custom-acp'];
+      const detail = error instanceof Error && error.message === CLI_DETECTION_TIMEOUT
+        ? error.message : '检测失败，请检查本机 CLI 路径后重试。';
+      return {
+        engine: provider.id,
+        presetId: provider.presetId,
+        name: provider.displayName || preset.defaultName,
+        protocol: preset.protocolLabel,
+        protocolKind: preset.protocolKind,
+        enabled: provider.enabled,
+        installed: false,
+        version: null,
+        resolvedPath: null,
+        loggedIn: false,
+        authState: 'unchecked',
+        authDetail: detail,
+        loginModes: preset.loginModes,
+        apiKeyEnvVar: preset.apiKeyEnvVar,
+        installCommand: preset.installCommand,
+        loginCommand: preset.loginCommand,
+        configHint: preset.configHint,
+        binaryPath: typeof provider.binaryPath === 'string' ? provider.binaryPath : '',
+        args: Array.isArray(provider.args) ? provider.args : preset.defaultArgs,
+        builtIn: Boolean(provider.builtIn),
+        detectionFailed: true,
+        diagnosticReason: diagnosticReason(error),
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }));
   return {
     hostname: os.hostname(),
     checkedAt: Date.now(),
@@ -1317,9 +1356,9 @@ async function detectPresetOnMachine(
 
   if (preset.presetId === 'pi') {
     const spec = resolvePiLaunchSpec(settings.piBinaryPath);
-    const exists = path.isAbsolute(spec.command)
+    const exists = !spec.missing && (path.isAbsolute(spec.command)
       ? fs.existsSync(spec.command)
-      : Boolean(await findExecutableInPathAsync(spec.command));
+      : Boolean(await findExecutableInPathAsync(spec.command)));
     if (exists) {
       return {
         presetId: preset.presetId,
@@ -1542,6 +1581,7 @@ function spawnHeadlessCliLogin(opts: {
   cliAutoOpensBrowser: boolean;
   store: AppStore;
   emitLoginEvent?: (payload: CliLoginEventPayload) => void;
+  verifyLogin?: () => Promise<boolean>;
 }): { started: boolean; mode: 'in-app'; needsCodeInput: boolean } {
   const {
     engineId,
@@ -1554,6 +1594,7 @@ function spawnHeadlessCliLogin(opts: {
     cliAutoOpensBrowser,
     store,
     emitLoginEvent,
+    verifyLogin,
   } = opts;
 
   cancelCliLoginSession(engineId);
@@ -1626,12 +1667,12 @@ function spawnHeadlessCliLogin(opts: {
     }
   });
 
-  proc.on('exit', (code) => {
-    if (activeLoginSessions.get(engineId) === session) {
-      activeLoginSessions.delete(engineId);
-    }
-    if (session.cancelled) return;
-    if (code === 0) {
+  proc.on('close', async (code) => {
+    if (activeLoginSessions.get(engineId) !== session || session.cancelled) return;
+    const verified = code === 0 && (!verifyLogin || await verifyLogin().catch(() => false));
+    if (activeLoginSessions.get(engineId) !== session || session.cancelled) return;
+    activeLoginSessions.delete(engineId);
+    if (verified) {
       const curVerified = store.getSettings().cliAuthVerifiedAt ?? {};
       store.updateSettings({
         cliAuthVerifiedAt: { ...curVerified, [engineId]: Date.now() },
@@ -1644,18 +1685,18 @@ function spawnHeadlessCliLogin(opts: {
         output: session.output.trim() || `${displayName} 账号登录认证成功！`,
       });
     } else {
+      const error = code === 0 ? '授权流程已结束，Codex CLI 仍未确认登录。请重新登录后再试。' : session.output
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .at(-1) || `登录进程退出 (code=${code ?? 'null'})`;
       emitLoginEvent?.({
         engine: engineId,
         state: 'error',
         authUrl: session.authUrl,
         needsCodeInput,
         output: session.output.trim(),
-        error:
-          session.output
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .filter(Boolean)
-            .at(-1) || `登录进程退出 (code=${code ?? 'null'})`,
+        error,
       });
     }
   });
@@ -1703,6 +1744,7 @@ export function launchCliEngineLogin(
       cliAutoOpensBrowser: true,
       store,
       emitLoginEvent,
+      verifyLogin: async () => (await checkCodexAuthStatusAsync(spec, true)).loggedIn,
     });
   }
 
@@ -1776,6 +1818,12 @@ export async function logoutCliEngine(
   const provider = findProviderConfig(store, engineId);
   const settings = store.getSettings();
 
+  if (provider.protocol === 'codex-app-server') {
+    const spec = resolveCodexLaunchSpec(provider.binaryPath || settings.codexBinaryPath);
+    const result = await runQuickCommandAsync(spec, ['logout'], 4000);
+    if (!result.ok) return { ok: false, message: 'Codex CLI 未确认退出，请检查 CLI 后重试。' };
+  }
+
   // Clear saved API key & verified timestamp
   const providers = getConfiguredProviders(store).map((p) =>
     p.id === engineId ? { ...p, apiKey: undefined } : p
@@ -1786,14 +1834,6 @@ export async function logoutCliEngine(
 
   // Provider-specific native CLI logout (async so Electron main never freezes)
   if (provider.protocol === 'codex-app-server') {
-    const spec = resolveCodexLaunchSpec(provider.binaryPath || settings.codexBinaryPath);
-    await runQuickCommandAsync(spec, ['logout'], 4000);
-    const codexAuth = path.join(os.homedir(), '.codex', 'auth.json');
-    try {
-      if (fs.existsSync(codexAuth)) fs.unlinkSync(codexAuth);
-    } catch {
-      // ignore
-    }
     return { ok: true, message: '已退出 Codex 账户登录' };
   }
 

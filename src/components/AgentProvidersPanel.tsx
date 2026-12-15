@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { readCliDetection } from '../cli-detection';
 import { createPortal } from 'react-dom';
 import {
   Plus,
@@ -59,6 +60,7 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
   const [engines, setEngines] = useState<CliEngineInfo[]>([]);
   const [checking, setChecking] = useState(false);
   const [selectedId, setSelectedId] = useState<string>('agy');
+  const [detectionError, setDetectionError] = useState('');
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<
     Record<string, { ok: boolean; message: string }>
@@ -141,8 +143,9 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
     setChecking(true);
+    setDetectionError('');
     try {
-      const res = await window.piDesktop?.checkCliEngines();
+      const res = await readCliDetection();
       if (res) {
         if (res.hostname) setHostname(res.hostname);
         if (res.checkedAt) setCheckedAt(res.checkedAt);
@@ -165,6 +168,7 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
         onNotify('已完成本机智能体提供方检查');
       }
     } catch (err: any) {
+      setDetectionError(err instanceof Error ? err.message : '检测失败，请重试。');
       if (!silent || showInPlace) onNotify(`检查失败：${err?.message || String(err)}`);
     } finally {
       refreshInFlightRef.current = false;
@@ -325,7 +329,7 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
         ].filter(Boolean);
         setTestResults((prev) => ({
           ...prev,
-          [engineId]: { ok: true, message: `连接正常 · ${parts.join(' ')}` },
+          [engineId]: { ok: true, message: res.detail || `连接正常 · ${parts.join(' ')}` },
         }));
       } else {
         setTestResults((prev) => ({
@@ -403,7 +407,8 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
       setAuthPanelEngineId(null);
       setWizardReauthOpen(false);
       await refreshEngines(true);
-      onNotify('API Key 已保存并生效');
+      const isCodex = configuredProviders.find((provider) => provider.id === engineId)?.protocol === 'codex-app-server';
+      onNotify(isCodex ? 'API Key 已保存，发送模型请求时验证' : 'API Key 已保存并生效');
     } catch (err: any) {
       onNotify(`保存失败：${err?.message || String(err)}`);
     }
@@ -421,7 +426,7 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
       setLoginSession((cur) => (cur?.engine === engineId ? null : cur));
       setAuthPanelEngineId((cur) => (cur === engineId ? null : cur));
       await refreshEngines(true);
-      onNotify(res?.message || '已退出登录');
+      onNotify(res?.message || (res?.ok ? '已退出登录' : '退出登录失败'));
     } catch (err: any) {
       onNotify(`退出失败：${err?.message || String(err)}`);
     } finally {
@@ -918,7 +923,7 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
             onClick={() => refreshEngines(false)}
           >
             <RefreshCw size={12.5} className={checking ? 'spin' : ''} />
-            <span>检查时间：{formatCheckedAgo(checkedAt)}</span>
+            <span>{detectionError ? '检测失败，点击重试' : `检查时间：${formatCheckedAgo(checkedAt)}`}</span>
           </button>
         </div>
       </div>
@@ -934,10 +939,14 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
             let statusSubtitle = '已停用';
             if (prov.enabled) {
               if (!info) {
-                statusSubtitle = '检测中…';
+                statusSubtitle = checking ? '检测中…' : detectionError || '未检查';
+              } else if (info.detectionFailed) {
+                statusSubtitle = info.authDetail;
               } else if (!info.installed) {
                 statusSubtitle = '未安装 · 点击查看安装命令';
-              } else if (info.authState === 'authenticated') {
+              } else if (info.protocolKind === 'pi-rpc' && info.authState === 'unauthenticated') {
+                statusSubtitle = '已安装 · 待配置模型';
+              } else if (info.protocolKind === 'codex-app-server' || info.authState === 'authenticated') {
                 statusSubtitle = info.authDetail;
               } else {
                 statusSubtitle = '已安装 · 未检查登录状态';
@@ -1044,14 +1053,18 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
               <div className="ap-detail-status-text-block">
                 <div className="ap-detail-label">状态</div>
                 <div className="ap-detail-desc">
-                  {selectedInfo?.authDetail || '正在检测本机 CLI 环境…'}
+                  {selectedInfo?.authDetail || (checking ? '正在检测本机 CLI 环境…' : detectionError || '尚未检测本机 CLI。')}
                   {selectedInfo?.resolvedPath && (
                     <span className="ap-detail-path-inline"> · {selectedInfo.resolvedPath}</span>
                   )}
                 </div>
               </div>
               <div className="ap-detail-status-btns">
-                {selectedInfo && !selectedInfo.installed ? (
+                {selectedInfo?.detectionFailed || (!selectedInfo && detectionError) ? (
+                  <button type="button" className="btn" disabled={checking} onClick={() => void refreshEngines(false)}>
+                    <RefreshCw size={12.5} /> 重新检测
+                  </button>
+                ) : selectedInfo && !selectedInfo.installed ? (
                   <button
                     type="button"
                     className="btn btn-blue"
@@ -1096,7 +1109,9 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
                 <div>
                   <div className="ap-detail-label">账户</div>
                   <div className="ap-detail-subdesc">
-                    {selectedInfo?.loggedIn
+                    {selectedProvider.protocol === 'codex-app-server'
+                      ? selectedInfo?.authDetail || '待检查登录状态'
+                      : selectedInfo?.loggedIn
                       ? selectedInfo.hasSavedApiKey
                         ? `已登录 · API Key (${selectedInfo.apiKeyEnvVar || 'API_KEY'})`
                         : '已登录'
@@ -1104,7 +1119,7 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
                   </div>
                 </div>
                 <div className="ap-account-actions">
-                  {selectedInfo?.loggedIn ? (
+                  {selectedInfo?.loggedIn || selectedInfo?.hasSavedApiKey ? (
                     <>
                       <button
                         type="button"
@@ -1668,13 +1683,14 @@ export const AgentProvidersPanel: React.FC<AgentProvidersPanelProps> = ({
                 const testResult = testResults[createdProviderId];
                 const isPiProvider =
                   configuredProviders.find((p) => p.id === createdProviderId)?.protocol === 'pi-rpc';
+                const isCodexProvider = createdInfo?.protocolKind === 'codex-app-server';
                 const statusLabel = !createdInfo
                   ? '检测中…'
                   : !isInstalled
                     ? '未安装'
                     : isLoggedIn
-                      ? '已认证'
-                      : '未登录';
+                      ? isCodexProvider ? 'CLI 已登录' : '已认证'
+                      : isCodexProvider && createdInfo.authState === 'unchecked' ? '待验证' : '未登录';
                 const statusTone = !createdInfo
                   ? 'muted'
                   : !isInstalled

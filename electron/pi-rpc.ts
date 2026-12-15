@@ -3,32 +3,30 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { packageEntry } from './package-files';
+import { PI_CLI_NOT_FOUND, resolvePiLaunchSpec } from './pi-launch';
+import { discoverLocalModels } from './local-models';
 
 import { piUserQuestion, readQuestionAnswers } from './user-question';
+import { terminateChildProcessTree } from './process-utils';
 import type { AppStore } from './store';
 import type { PermissionMode, PiRuntimeStatus, UserQuestion } from './types';
 
+const PI_IDLE_RELEASE_MS = process.platform === 'win32' ? 3500 : 15000;
+
 const PI_LIVE_PROGRESS_PROMPT = [
   '[Live Progress Narration]',
-  'During multi-step tasks that invoke tools, do not stay silent until the very end. Always respond in the user\'s language (or the language explicitly requested by the user/rules):',
-  '1. Before your first tool batch, write 1–2 concise sentences in your visible response explaining what you are about to inspect or do.',
-  '2. Whenever you finish a phase, find the root cause, or move to the next step, write 1–2 concise sentences alongside the tool calls summarizing what you did and what comes next.',
-  '3. For tasks with 3+ distinct phases, maintain a concise goal checklist via `update_steps` in the user\'s language and mark all steps `done` before your final reply.',
+  'Always respond in the user\'s language (or the language explicitly requested by the user/rules):',
+  '1. Opening sentence (MANDATORY on every turn that calls tools): Before your very first tool call, ALWAYS write 1–2 concise sentences stating your plan/approach — never start a turn silently with a tool call.',
+  '2. For multi-step work, publish the whole initial checklist with `update_steps` as the first tool call when available. Mark step 1 in_progress and the rest pending. Include preliminary reads, directory checks and setup in the plan and publish it before doing them. Update the active step at each substantive phase change. Use optional `commentary` when visible assistant text is unavailable. Mark completed steps before the final reply.',
+  '3. Phase cadence: Stay silent during intermediate tool calls within the same phase. Write 1–2 concise sentences only when transitioning between phases or reporting a key finding.',
 ].join('\n');
 
 interface PendingRequest {
   resolve: (value: any) => void;
   reject: (reason?: any) => void;
   timer: NodeJS.Timeout;
+  waitForCompaction?: (active: boolean) => void;
   command: string;
-}
-
-interface LaunchSpec {
-  command: string;
-  prefixArgs: string[];
-  envExtra?: Record<string, string>;
-  shell?: boolean;
-  displayLabel: string;
 }
 
 interface ManagedRuntime {
@@ -48,6 +46,7 @@ interface ManagedRuntime {
   stdoutBuffer: Buffer;
   pending: Map<string, PendingRequest>;
   reqSeq: number;
+  idleReleaseTimer?: NodeJS.Timeout;
 }
 
 export interface PiEventPayload {
@@ -67,137 +66,11 @@ export interface PiInstallInfo {
   error?: string;
 }
 
-export function resolvePiLaunchSpec(customBinaryPath?: string): LaunchSpec {
-  const isWin = process.platform === 'win32';
-  const trimmed = customBinaryPath?.trim();
-  if (trimmed) {
-    if (trimmed.toLowerCase().endsWith('.js') || trimmed.toLowerCase().endsWith('.mjs')) {
-      const nodeBin = findExecutable('node') ?? process.execPath;
-      const envExtra = nodeBin === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : undefined;
-      return {
-        command: nodeBin,
-        prefixArgs: [trimmed],
-        envExtra,
-        displayLabel: `${nodeBin} ${trimmed}`,
-      };
-    }
-    return {
-      command: trimmed,
-      prefixArgs: [],
-      shell: isWin && /\.(cmd|bat|ps1)$/i.test(trimmed),
-      displayLabel: trimmed,
-    };
-  }
-
-  // On Windows, prefer invoking the underlying cli.js directly with node.exe
-  // to avoid cmd.exe quoting issues with Chinese paths, spaces, and clean signal handling.
-  const piBin = findExecutable('pi');
-  if (piBin) {
-    const binDir = path.dirname(piBin);
-    const candidates = [
-      path.join(binDir, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'cli.js'),
-      path.join(binDir, '..', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'cli.js'),
-    ];
-    for (const cliJs of candidates) {
-      if (fs.existsSync(cliJs)) {
-        const nodeBin = findExecutable('node') ?? process.execPath;
-        const envExtra = nodeBin === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : undefined;
-        return {
-          command: nodeBin,
-          prefixArgs: [cliJs],
-          envExtra,
-          displayLabel: cliJs,
-        };
-      }
-    }
-    return {
-      command: piBin,
-      prefixArgs: [],
-      shell: isWin && /\.(cmd|bat)$/i.test(piBin),
-      displayLabel: piBin,
-    };
-  }
-
-  return {
-    command: isWin ? 'pi.cmd' : 'pi',
-    prefixArgs: [],
-    shell: isWin,
-    displayLabel: 'pi',
-  };
-}
-
-export function resolvePiPackageIndexPath(customBinaryPath?: string): {
-  nodeBin: string;
-  indexPath: string;
-  envExtra?: Record<string, string>;
-} | null {
-  const nodeBin = findExecutable('node') ?? process.execPath;
-  const envExtra = nodeBin === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : undefined;
-  const candidates: string[] = [];
-
-  const spec = resolvePiLaunchSpec(customBinaryPath);
-  const firstArg = spec.prefixArgs[0];
-  if (firstArg && /\.(js|mjs)$/i.test(firstArg)) {
-    candidates.push(path.join(path.dirname(firstArg), 'index.js'));
-  }
-
-  const piBin = customBinaryPath?.trim() || findExecutable('pi');
-  if (piBin) {
-    const binDir = path.dirname(piBin);
-    candidates.push(
-      path.join(binDir, 'index.js'),
-      path.join(binDir, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
-      path.join(binDir, '..', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
-      path.join(binDir, '..', 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js')
-    );
-    try {
-      const real = fs.realpathSync(piBin);
-      candidates.push(path.join(path.dirname(real), 'index.js'));
-    } catch {
-      // ignore realpath errors
-    }
-  }
-
-  for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate)) {
-        return { nodeBin, indexPath: candidate, envExtra };
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return null;
-}
-
-function findExecutable(name: string): string | null {
-  try {
-    const isWin = process.platform === 'win32';
-    const out = execFileSync(isWin ? 'where.exe' : 'which', [name], {
-      encoding: 'utf-8',
-      windowsHide: true,
-      timeout: 3000,
-    });
-    const lines = out
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (isWin) {
-      const preferred =
-        lines.find((l) => l.toLowerCase().endsWith('.exe')) ??
-        lines.find((l) => l.toLowerCase().endsWith('.cmd')) ??
-        lines[0];
-      return preferred ?? null;
-    }
-    return lines[0] ?? null;
-  } catch {
-    return null;
-  }
-}
-
 export class PiRpcManager {
   private readonly runtimes = new Map<string, ManagedRuntime>();
   private readonly runtimeStarts = new Map<string, Promise<ManagedRuntime>>();
+  private discovery?: Promise<{ found: number; added: number; error?: string }>;
+  private scanned = false;
 
   constructor(
     private readonly store: AppStore,
@@ -210,6 +83,7 @@ export class PiRpcManager {
     const settings = this.store.getSettings();
     const spec = resolvePiLaunchSpec(settings.piBinaryPath);
     try {
+      if (spec.missing) throw new Error(PI_CLI_NOT_FOUND);
       const out = execFileSync(spec.command, [...spec.prefixArgs, '--version'], {
         encoding: 'utf-8',
         windowsHide: true,
@@ -286,7 +160,25 @@ export class PiRpcManager {
     }
   }
 
+  public async scanLocalModels(manual = false): Promise<{ found: number; added: number; error?: string }> {
+    if (this.discovery && !manual) return this.discovery;
+    // A manual scan may include ports just saved while the startup scan was running.
+    if (this.discovery && !this.scanned) await this.discovery;
+    const settings = this.store.getSettings();
+    if (!manual && settings.autoDiscoverLocalModels === false) return { found: 0, added: 0 };
+    if (resolvePiLaunchSpec(settings.piBinaryPath).missing) {
+      return { found: 0, added: 0, error: '未找到 Pi CLI，请先安装或检查路径' };
+    }
+    const dir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), '.pi', 'agent');
+    this.scanned = false;
+    this.discovery = discoverLocalModels(dir, undefined, settings.localModelPorts)
+      .catch(() => ({ found: 0, added: 0, error: '无法更新 models.json，请检查格式和写入权限' }))
+      .finally(() => { this.scanned = true; });
+    return this.discovery;
+  }
+
   public async listAvailableModels(): Promise<any[]> {
+    await this.scanLocalModels();
     // 1. Prefer querying an already-running ready runtime (instant)
     for (const rt of this.runtimes.values()) {
       if (rt.state === 'ready' && rt.proc.exitCode === null && !rt.proc.killed) {
@@ -302,6 +194,7 @@ export class PiRpcManager {
     // 2. Fallback: quick ephemeral RPC query so Settings works before opening a chat
     const settings = this.store.getSettings();
     const spec = resolvePiLaunchSpec(settings.piBinaryPath);
+    if (spec.missing) return [];
     return new Promise<any[]>((resolve) => {
       let settled = false;
       const done = (models: any[]) => {
@@ -615,6 +508,7 @@ export class PiRpcManager {
   }
 
   private async ensureRuntimeInternal(threadId: string, forceRestart: boolean): Promise<ManagedRuntime> {
+    await this.scanLocalModels();
     const thread = this.store.getThread(threadId);
     if (!thread) {
       throw new Error(`找不到会话: ${threadId}`);
@@ -643,6 +537,7 @@ export class PiRpcManager {
       existing.permissionMode === thread.permissionMode &&
       (existing.state === 'streaming' || existing.skillsSignature === skillsSignature)
     ) {
+      this.clearIdleRelease(existing);
       return existing;
     }
 
@@ -650,8 +545,12 @@ export class PiRpcManager {
       await this.stopRuntime(threadId);
     }
 
+    // Release idle Pi runtimes from other threads so their Windows folder locks do not linger
+    void this.releaseIdleRuntimes(threadId).catch(() => {});
+
     const settings = this.store.getSettings();
     const spec = resolvePiLaunchSpec(settings.piBinaryPath);
+    if (spec.missing) throw new Error(PI_CLI_NOT_FOUND);
     fs.mkdirSync(path.dirname(thread.sessionFile), { recursive: true });
     this.sanitizeSessionFileForPi(thread.sessionFile);
 
@@ -775,6 +674,7 @@ export class PiRpcManager {
       rt.state = 'ready';
       rt.error = undefined;
       this.emitStatus(rt);
+      this.scheduleIdleRelease(rt);
       return rt;
     } catch (err: any) {
       rt.state = 'error';
@@ -816,15 +716,30 @@ export class PiRpcManager {
       return;
     }
 
+    // Pi acknowledges prompt only after preflight (including automatic compaction).
+    if (record.type === 'extension_ui_request' && record.method === 'setStatus' &&
+        record.statusKey === 'sigma-compaction' && record.statusText) {
+      for (const request of rt.pending.values()) {
+        request.waitForCompaction?.(true);
+      }
+    }
+    if (record.type === 'compaction_start' || record.type === 'compaction_end') {
+      for (const request of rt.pending.values()) {
+        request.waitForCompaction?.(record.type === 'compaction_start');
+      }
+    }
     // Track streaming state transitions
     if (record.type === 'agent_start') {
+      this.clearIdleRelease(rt);
       rt.state = 'streaming';
       this.emitStatus(rt);
     } else if (record.type === 'agent_settled') {
       rt.pendingQuestions.clear();
       rt.state = 'ready';
       this.emitStatus(rt);
+      this.scheduleIdleRelease(rt);
     } else if (record.type === 'extension_ui_request' && record.method === 'select' && typeof record.id === 'string') {
+      this.clearIdleRelease(rt);
       const questions = piUserQuestion(record.title);
       if (questions.length) {
         rt.pendingQuestions.set(record.id, questions);
@@ -854,21 +769,68 @@ export class PiRpcManager {
         return;
       }
       const id = `req_${++rt.reqSeq}_${Date.now()}`;
-      const timer = setTimeout(() => {
+      const expire = () => {
         rt.pending.delete(id);
-        reject(new Error(`RPC 命令超时: ${payload.type}`));
-      }, timeoutMs);
-
-      rt.pending.set(id, { resolve, reject, timer, command: String(payload.type) });
+        reject(new Error(payload.type === 'prompt'
+          ? '尚未收到 Pi 的发送确认。请检查会话状态，避免重复发送。'
+          : `RPC 命令超时: ${payload.type}`));
+      };
+      const entry: PendingRequest = { resolve, reject, timer: setTimeout(expire, timeoutMs), command: String(payload.type) };
+      if ((payload.type === 'prompt' && !payload.streamingBehavior) || payload.type === 'compact') {
+        let paused = false;
+        entry.waitForCompaction = (active) => {
+          if (!active && !paused) return;
+          paused = active;
+          clearTimeout(entry.timer);
+          // A stuck CLI must still have a finite deadline. Never retry a prompt.
+          entry.timer = setTimeout(expire, active ? Math.max(timeoutMs, 30 * 60_000) : timeoutMs);
+        };
+      }
+      rt.pending.set(id, entry);
       const line = `${JSON.stringify({ ...payload, id })}\n`;
       rt.proc.stdin.write(line, 'utf-8', (err) => {
         if (err) {
-          clearTimeout(timer);
+          clearTimeout(entry.timer);
           rt.pending.delete(id);
           reject(err);
         }
       });
     });
+  }
+
+  private clearIdleRelease(rt: ManagedRuntime): void {
+    if (rt.idleReleaseTimer) {
+      clearTimeout(rt.idleReleaseTimer);
+      rt.idleReleaseTimer = undefined;
+    }
+  }
+
+  private scheduleIdleRelease(rt: ManagedRuntime, delayMs = PI_IDLE_RELEASE_MS): void {
+    this.clearIdleRelease(rt);
+    if (rt.state !== 'ready' || rt.pending.size > 0 || rt.pendingQuestions.size > 0) return;
+    rt.idleReleaseTimer = setTimeout(() => {
+      rt.idleReleaseTimer = undefined;
+      if (
+        this.runtimes.get(rt.threadId) === rt &&
+        rt.state === 'ready' &&
+        rt.pending.size === 0 &&
+        rt.pendingQuestions.size === 0
+      ) {
+        void this.stopRuntime(rt.threadId);
+      }
+    }, delayMs);
+  }
+
+  public async releaseIdleRuntimes(exceptThreadId?: string): Promise<void> {
+    const idleIds: string[] = [];
+    for (const [id, rt] of this.runtimes) {
+      if (exceptThreadId && id === exceptThreadId) continue;
+      if (rt.state === 'ready' && rt.pending.size === 0 && rt.pendingQuestions.size === 0) {
+        idleIds.push(id);
+      }
+    }
+    if (idleIds.length === 0) return;
+    await Promise.all(idleIds.map((id) => this.stopRuntime(id).catch(() => {})));
   }
 
   public async sendCommand(
@@ -877,11 +839,18 @@ export class PiRpcManager {
     timeoutMs = 60000
   ): Promise<any> {
     const rt = await this.ensureRuntime(threadId);
-    const res = await this.sendCommandInternal(rt, payload, timeoutMs);
-    if (payload?.type === 'get_available_models' && Array.isArray(res?.models)) {
-      return { ...res, models: this.filterModelsByModelsJson(res.models) };
+    this.clearIdleRelease(rt);
+    try {
+      const res = await this.sendCommandInternal(rt, payload, timeoutMs);
+      if (payload?.type === 'get_available_models' && Array.isArray(res?.models)) {
+        return { ...res, models: this.filterModelsByModelsJson(res.models) };
+      }
+      return res;
+    } finally {
+      if (this.runtimes.get(threadId) === rt && rt.state === 'ready') {
+        this.scheduleIdleRelease(rt);
+      }
     }
-    return res;
   }
 
   public sendExtensionUIResponse(threadId: string, response: Record<string, any>): boolean {
@@ -911,34 +880,11 @@ export class PiRpcManager {
   public async stopRuntime(threadId: string): Promise<void> {
     const rt = this.runtimes.get(threadId);
     if (!rt) return;
+    this.clearIdleRelease(rt);
     this.runtimes.delete(threadId);
     this.rejectAllPending(rt, new Error('Pi 运行时已关闭'));
 
-    await new Promise<void>((resolve) => {
-      if (rt.proc.exitCode !== null) {
-        resolve();
-        return;
-      }
-      const killTimer = setTimeout(() => {
-        try {
-          rt.proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 2500);
-
-      rt.proc.once('exit', () => {
-        clearTimeout(killTimer);
-        resolve();
-      });
-
-      try {
-        rt.proc.stdin.end();
-      } catch {
-        // ignore
-      }
-    });
+    await terminateChildProcessTree(rt.proc, 600);
 
     this.onStatus({
       status: {

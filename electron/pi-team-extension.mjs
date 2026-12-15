@@ -400,7 +400,8 @@ export default function agentTeamExtension(pi) {
 
   // Dynamically inform the lead agent about all connected models so it can dispatch multi-model subtasks
   pi.on('before_agent_start', (event, ctx) => {
-    if (!isDynamicModelAllowed() || !pi.getActiveTools().includes('agent_team')) return;
+    if (event.systemPromptOptions?.selectedTools?.length === 0 ||
+        !isDynamicModelAllowed() || !pi.getActiveTools().includes('agent_team')) return;
     const connected = listConnectedModels(ctx);
     if (connected.length === 0) return;
 

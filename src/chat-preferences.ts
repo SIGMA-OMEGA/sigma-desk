@@ -60,8 +60,8 @@ export async function applyChatPreference(
         .then((res) => Array.isArray(res?.levels) ? res.levels : undefined).catch(() => undefined),
     ]);
   }
-  const level = preference.thinkingLevel;
   const activeModel = matchingChatModel(models, state?.model) ?? state?.model;
+  const level = preference.thinkingLevel;
   const supported = activeModel?.supportedEfforts?.length ? activeModel.supportedEfforts : levels;
   if (level && level !== state?.thinkingLevel && (
     supported?.length ? supported.includes(level) : level === 'off' || activeModel?.reasoning

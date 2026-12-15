@@ -7,6 +7,7 @@ import { ChatView } from './components/ChatView';
 import { SideChat } from './components/SideChat';
 import { RightPanel, type RightPanelHandle } from './components/RightPanel';
 import { ImageContextMenu } from './components/ImageContextMenu';
+import { FileContextMenu } from './components/FileContextMenu';
 import { SettingsSidebar, type CodexSettingsTab } from './components/SettingsSidebar';
 import { ExtensionsSidebar } from './components/ExtensionsSidebar';
 import { SettingsView } from './components/SettingsView';
@@ -14,12 +15,23 @@ import { PluginsView, type ExtensionTab } from './components/PluginsView';
 import { AutomationsView } from './components/AutomationsView';
 import { CreateProjectModal } from './components/CreateProjectModal';
 import { closeStreamWindow, recordStreamDelta, settleTelemetry, startTelemetry } from './thread-telemetry';
-import { compactRunText, flushRunCommentary, removeRunCommentaryEcho } from './run-log';
+import { parseBuiltinSlashCommand, resolveThreadMentionsInPrompt } from './slash-actions';
+import { applyCommentaryEvent, compactRunText, flushRunCommentary, isImageViewTool, removeRunCommentaryEcho } from './run-log';
 import { nativeSkillInvocation } from './skill-activity';
+import { applyToolPlan, CONTINUE_TEXT, extractAssistantReply, extractTextFromContent, extractThinkingFromContent, lastToolBlockIndex, mapPiAgentMessagesToUI, normalizePlanSteps, truncationOf } from './pi-message-map';
 import { applyChatPreference, draftThinkingLevels, matchingChatModel, preferredChatEngine, sameChatModel } from './chat-preferences';
 import type { ChatPreference, RecentChatPreferences } from './chat-preferences';
 import { sendPreparedPrompt } from './chat-startup';
 import { applyAppearanceToDocument, normalizeAppearance } from './appearance';
+import { workspaceProfile } from './workspace-profile';
+import { formatDiffCommentsForPrompt, type DiffReviewComment } from './diff-comments';
+import {
+  computeMaxSplitWidth,
+  FULL_VIEW_DETENT_HOLD_MS,
+  MAX_SAVED_RIGHT_PANEL_WIDTH,
+  MIN_RIGHT_PANEL_WIDTH,
+  stepRightPanelResize,
+} from './right-panel-resize';
 import type { BrowserTabInfo } from '../electron/browser-protocol';
 import { STANDALONE_CONVERSATIONS_PROJECT_ID } from './types/pi';
 import type {
@@ -27,7 +39,6 @@ import type {
   AgentEngine,
   AppSettings,
   AppStoreData,
-  AssistantStep,
   AttachmentItem,
   AutomationItem,
   CodeReviewRefs,
@@ -39,7 +50,6 @@ import type {
   PermissionMode,
   PiModel,
   PiRuntimeStatus,
-  PlanChecklistItem,
   ProjectItem,
   RightPanelTab,
   ThreadItem,
@@ -164,6 +174,7 @@ function reviewQuestion(question: string, options: Array<{ label: string; descri
 const ENGINE_MODELS_CACHE_KEY = 'pi_desk_engine_models_cache_v1';
 const RECENT_CHAT_PREFERENCES_KEY = 'pi_desk_recent_chat_preferences_v1';
 const EMPTY_ATTACHMENTS: AttachmentItem[] = [];
+const EMPTY_DIFF_COMMENTS: DiffReviewComment[] = [];
 const EMPTY_GIT_FILES: GitChangedFile[] = [];
 const EMPTY_TURN_CHANGES: TurnChangesRecord[] = [];
 
@@ -212,215 +223,20 @@ function createEmptyRuntimeData(): ThreadRuntimeData {
   };
 }
 
-function extractTextFromContent(content: any): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  return content
-    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-    .map((b) => b.text)
-    .join('');
-}
-
-function lastToolBlockIndex(content: unknown): number {
-  if (!Array.isArray(content)) return -1;
-  for (let i = content.length - 1; i >= 0; i--) {
-    if (content[i]?.type === 'toolCall') return i;
-  }
-  return -1;
-}
-
-function extractThinkingFromContent(content: any): string {
-  if (!Array.isArray(content)) return '';
-  return content
-    .filter((b) => b && b.type === 'thinking' && typeof b.thinking === 'string')
-    .map((b) => b.thinking)
-    .join('\n');
-}
-
-function normalizePlanSteps(raw: any): PlanChecklistItem[] {
-  if (!Array.isArray(raw)) return [];
-  const out: PlanChecklistItem[] = [];
-  for (const s of raw) {
-    const title = String(s?.title || s?.step || s?.content || '').trim();
-    if (!title) continue;
-    const rawSt = String(s?.status || 'pending').toLowerCase();
-    const status: PlanChecklistItem['status'] =
-      rawSt === 'completed' || rawSt === 'done'
-        ? 'done'
-        : rawSt === 'in_progress' || rawSt === 'inprogress' || rawSt === 'running'
-          ? 'in_progress'
-          : rawSt === 'failed' || rawSt === 'error'
-            ? 'failed'
-            : rawSt === 'skipped' || rawSt === 'cancelled'
-              ? 'skipped'
-              : 'pending';
-    out.push({ title, status });
-  }
-  return out;
-}
-
-function extractImagesFromContent(content: any): Array<{ data: string; mimeType: string }> {
-  if (!Array.isArray(content)) return [];
-  return content
-    .filter((b) => b && b.type === 'image' && typeof b.data === 'string')
-    .map((b) => ({ data: b.data, mimeType: b.mimeType || 'image/png' }));
-}
-
-function mapPiAgentMessagesToUI(rawMessages: any[]): UIMessage[] {
-  const result: UIMessage[] = [];
-  const toolResultByCallId = new Map<
-    string,
-    { output: string; isError: boolean; images: Array<{ data: string; mimeType: string }> }
-  >();
-
-  for (const m of rawMessages) {
-    if (m?.role === 'toolResult' && m.toolCallId) {
-      toolResultByCallId.set(m.toolCallId, {
-        output: extractTextFromContent(m.content),
-        isError: Boolean(m.isError),
-        images: extractImagesFromContent(m.content),
-      });
-    }
-  }
-
-  let lastUserTs: number | null = null;
-
-  for (let i = 0; i < rawMessages.length; i++) {
-    const m = rawMessages[i];
-    if (!m || m.role === 'system' || m.role === 'toolResult') continue;
-
-    if (m.role === 'user') {
-      const ts = m.timestamp ?? Date.now();
-      const text = extractTextFromContent(m.content);
-      lastUserTs = typeof m.timestamp === 'number' ? m.timestamp : null;
-      result.push({
-        id: `hist_u_${i}_${m.timestamp ?? i}`,
-        role: 'user',
-        text,
-        invokedSkill: m.sigmaInvokedSkill ?? nativeSkillInvocation(text)?.[1],
-        images: extractImagesFromContent(m.content),
-        timestamp: ts,
-      });
-    } else if (m.role === 'assistant') {
-      const lastToolIndex = lastToolBlockIndex(m.content);
-      const text = extractTextFromContent(lastToolIndex < 0 ? m.content : m.content.slice(lastToolIndex + 1));
-      const thinking = extractThinkingFromContent(m.content);
-      const tools: ToolActivity[] = [];
-      const toolImages: Array<{ data: string; mimeType: string }> = [];
-      const turnSteps: AssistantStep[] = [];
-      let turnPlanSteps: PlanChecklistItem[] | undefined;
-
-      if (Array.isArray(m.content)) {
-        for (let bIdx = 0; bIdx < m.content.length; bIdx++) {
-          const b = m.content[bIdx];
-          if (b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
-            turnSteps.push({ kind: 'thought', id: `hist_th_${i}_${bIdx}`, text: b.thinking });
-          } else if (b?.type === 'text' && bIdx < lastToolIndex && typeof b.text === 'string' && b.text.trim()) {
-            turnSteps.push({ kind: 'commentary', id: `hist_note_${i}_${bIdx}`, text: b.text });
-          } else if (b?.type === 'toolCall') {
-            const res = toolResultByCallId.get(b.id);
-            const id = b.id || `tc_${i}_${bIdx}`;
-            const toolArgs = b.arguments ?? {};
-            tools.push({
-              id,
-              name: b.name || 'tool',
-              args: toolArgs,
-              status: res ? (res.isError ? 'error' : 'done') : 'done',
-              output: res?.output,
-            });
-            if (
-              /^(update_steps|update_plan|todo_write|todowrite|write_todos)$/i.test(
-                String(b.name || '')
-              ) &&
-              toolArgs &&
-              typeof toolArgs === 'object'
-            ) {
-              const parsedSteps = normalizePlanSteps(
-                (toolArgs as any).steps ||
-                  (toolArgs as any).plan ||
-                  (toolArgs as any).todos ||
-                  (toolArgs as any).entries
-              );
-              if (parsedSteps.length > 0) turnPlanSteps = parsedSteps;
-            }
-            if (res?.images?.length) toolImages.push(...res.images);
-            turnSteps.push({ kind: 'tool', id: `hist_st_${id}`, toolId: id });
-          }
-        }
-      }
-
-      const turnDurationMs =
-        lastUserTs != null && typeof m.timestamp === 'number' && m.timestamp > lastUserTs
-          ? Math.max(1000, m.timestamp - lastUserTs)
-          : undefined;
-
-      // Merge consecutive assistant tool-loop turns into one clean Codex timeline turn
-      const prev = result[result.length - 1];
-      if (prev && prev.role === 'assistant' && prev.tools && prev.tools.length > 0) {
-        const mergedSteps = [...(prev.steps ?? [])];
-        if (prev.text.trim()) {
-          mergedSteps.push({
-            kind: 'commentary',
-            id: `hist_mid_${i}`,
-            text: prev.text.trim(),
-          });
-        }
-        mergedSteps.push(...turnSteps);
-        prev.text = text;
-        prev.thinking = [prev.thinking, thinking].filter(Boolean).join('\n\n');
-        prev.tools = [...prev.tools, ...tools];
-        prev.steps = mergedSteps;
-        if (turnPlanSteps && turnPlanSteps.length > 0) {
-          prev.planSteps = turnPlanSteps;
-        }
-        if (toolImages.length > 0) {
-          prev.images = [...(prev.images ?? []), ...toolImages];
-        }
-        prev.timestamp = m.timestamp ?? prev.timestamp;
-        if (turnDurationMs != null) prev.durationMs = turnDurationMs;
-        prev.isError = m.stopReason === 'error';
-        prev.errorMessage = m.errorMessage;
-        prev.modelLabel = m.responseModel || m.model || prev.modelLabel;
-      } else {
-        result.push({
-          id: `hist_a_${i}_${m.timestamp ?? i}`,
-          role: 'assistant',
-          text,
-          thinking,
-          tools,
-          steps: turnSteps.length > 0 ? turnSteps : undefined,
-          planSteps: turnPlanSteps,
-          images: toolImages.length > 0 ? toolImages : undefined,
-          timestamp: m.timestamp ?? Date.now(),
-          durationMs: turnDurationMs,
-          isError: m.stopReason === 'error',
-          errorMessage: m.errorMessage,
-          modelLabel: m.responseModel || m.model,
-        });
-      }
-    } else if (m.role === 'bashExecution') {
-      result.push({
-        id: `hist_b_${i}_${m.timestamp ?? i}`,
-        role: 'bash',
-        text: m.output ?? '',
-        bashCommand: m.command ?? '',
-        bashExitCode: m.exitCode,
-        timestamp: m.timestamp ?? Date.now(),
-      });
-    } else if (m.role === 'compactionSummary') {
-      result.push({
-        id: `hist_c_${i}_${m.timestamp ?? i}`,
-        role: 'compaction',
-        text: m.summary ?? '',
-        timestamp: m.timestamp ?? Date.now(),
-      });
-    }
-  }
-  return result;
-}
-
 export const App: React.FC = () => {
   const [store, setStore] = useState<AppStoreData | null>(null);
+  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
+  useEffect(() => {
+    let received = false;
+    const off = window.piDesktop?.onUpdateVersion?.(version => {
+      received = true;
+      setUpdateVersion(version);
+    });
+    void window.piDesktop?.getUpdateVersion?.().then(version => {
+      if (!received) setUpdateVersion(version);
+    }).catch(() => {});
+    return () => { received = true; off?.(); };
+  }, []);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('pi-desk:sidebar-width'));
@@ -428,9 +244,13 @@ export const App: React.FC = () => {
   });
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('pi-desk:right-width'));
-    return Number.isFinite(saved) && saved >= 260 && saved <= 620 ? saved : 340;
+    return Number.isFinite(saved) && saved >= MIN_RIGHT_PANEL_WIDTH && saved <= MAX_SAVED_RIGHT_PANEL_WIDTH
+      ? saved
+      : 340;
   });
   const [resizingPane, setResizingPane] = useState<'left' | 'right' | null>(null);
+  const [rightResizeDetent, setRightResizeDetent] = useState<'expand' | 'restore' | null>(null);
+  const mainCanvasRef = useRef<HTMLElement>(null);
   const [activeSection, setActiveSection] = useState<ActiveNavSection>('chat');
   const [extensionsTab, setExtensionsTab] = useState<ExtensionTab>('plugins');
   const [inspectPluginRequest, setInspectPluginRequest] = useState<{
@@ -464,6 +284,28 @@ export const App: React.FC = () => {
   };
   const [projectPickerOpenSignal, setProjectPickerOpenSignal] = useState(0);
   const [createProjectModalOpen, setCreateProjectModalOpen] = useState(false);
+  const [missingProjectIds, setMissingProjectIds] = useState<Set<string>>(() => new Set());
+  const missingProjectIdsRef = useRef<Set<string>>(missingProjectIds);
+  missingProjectIdsRef.current = missingProjectIds;
+
+  const refreshMissingProjects = useCallback(async () => {
+    try {
+      const map = await window.piDesktop?.checkProjectsExistence?.();
+      if (!map || typeof map !== 'object') return new Set<string>();
+      const next = new Set<string>();
+      for (const [id, exists] of Object.entries(map)) {
+        if (!exists) next.add(id);
+      }
+      setMissingProjectIds((prev) => {
+        if (prev.size === next.size && [...prev].every((id) => next.has(id))) return prev;
+        return next;
+      });
+      missingProjectIdsRef.current = next;
+      return next;
+    } catch {
+      return missingProjectIdsRef.current;
+    }
+  }, []);
   const [navHistory, setNavHistory] = useState<string[]>([]);
   const [navIndex, setNavIndex] = useState(-1);
 
@@ -479,7 +321,7 @@ export const App: React.FC = () => {
   } | null>(null);
   const sideChatId = useRef(0);
   const rightPanelRef = useRef<RightPanelHandle>(null);
-  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
+  const [diffSelection, setDiffSelection] = useState<{ file: string | null; line?: number }>({ file: null });
   const [gitReviewRequest, setGitReviewRequest] = useState(0);
   const [reviewSource, setReviewSource] = useState<'turn' | 'git'>('turn');
   const [reviewSelection, setReviewSelection] = useState<{ threadId: string; recordId: string } | null>(null);
@@ -549,7 +391,50 @@ export const App: React.FC = () => {
   const [pendingGitProjects, setPendingGitProjects] = useState<Set<string>>(() => new Set());
   const [draftByThread, setDraftByThread] = useState<Record<string, string>>({});
   const [attachmentsByThread, setAttachmentsByThread] = useState<Record<string, AttachmentItem[]>>({});
+  const [diffCommentsByThread, setDiffCommentsByThread] = useState<Record<string, DiffReviewComment[]>>({});
   const attachmentDraftKey = isDraftNewChat ? '' : activeThreadId ?? '';
+  const currentDiffComments = diffCommentsByThread[attachmentDraftKey] ?? EMPTY_DIFF_COMMENTS;
+  const handleAddDiffComment = useCallback(
+    (draft: Omit<DiffReviewComment, 'id' | 'createdAt'>) => {
+      const nextItem: DiffReviewComment = {
+        ...draft,
+        id: `dc_${crypto.randomUUID()}`,
+        createdAt: Date.now(),
+      };
+      setDiffCommentsByThread((prev) => ({
+        ...prev,
+        [attachmentDraftKey]: [...(prev[attachmentDraftKey] ?? EMPTY_DIFF_COMMENTS), nextItem],
+      }));
+    },
+    [attachmentDraftKey]
+  );
+  const handleUpdateDiffComment = useCallback(
+    (commentId: string, body: string) => {
+      const trimmed = body.trim();
+      if (!trimmed) return;
+      setDiffCommentsByThread((prev) => ({
+        ...prev,
+        [attachmentDraftKey]: (prev[attachmentDraftKey] ?? EMPTY_DIFF_COMMENTS).map((item) =>
+          item.id === commentId ? { ...item, body: trimmed } : item
+        ),
+      }));
+    },
+    [attachmentDraftKey]
+  );
+  const handleDeleteDiffComment = useCallback(
+    (commentId: string) => {
+      setDiffCommentsByThread((prev) => ({
+        ...prev,
+        [attachmentDraftKey]: (prev[attachmentDraftKey] ?? EMPTY_DIFF_COMMENTS).filter(
+          (item) => item.id !== commentId
+        ),
+      }));
+    },
+    [attachmentDraftKey]
+  );
+  const handleClearDiffComments = useCallback(() => {
+    setDiffCommentsByThread((prev) => ({ ...prev, [attachmentDraftKey]: EMPTY_DIFF_COMMENTS }));
+  }, [attachmentDraftKey]);
   const setDraftAttachments = useCallback<React.Dispatch<React.SetStateAction<AttachmentItem[]>>>(
     (update) => setAttachmentsByThread((prev) => ({
       ...prev,
@@ -619,7 +504,28 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Initial bootstrap
+  // Warm the Pi picker even on a fresh install with no open chat.
+  useEffect(() => {
+    let current = true;
+    const discover = () => {
+      window.removeEventListener('focus', discover);
+      void window.piDesktop?.discoverLocalModels?.().then(async result => {
+        if (!current) return;
+        if (result.error) {
+          // Pi may have been installed in a separate terminal while Desk was open.
+          window.addEventListener('focus', discover);
+          return;
+        }
+        if (!result.found) return;
+        await refreshProviderDisplayNames();
+        const models = await window.piDesktop?.listAvailableModels();
+        if (current && models?.length) updateEngineModelsCache('pi', models, null);
+      }).catch(() => {});
+    };
+    discover();
+    return () => { current = false; window.removeEventListener('focus', discover); };
+  }, [refreshProviderDisplayNames, updateEngineModelsCache]);
+
   useEffect(() => {
     refreshProviderDisplayNames();
     refreshStore().then((data) => {
@@ -711,6 +617,7 @@ export const App: React.FC = () => {
   const reviewContextRef = useRef(reviewContext);
   reviewContextRef.current = reviewContext;
 
+  const profile = workspaceProfile(store?.settings.userDisplayName);
   const enabledSkillsCount = useMemo(() => {
     if (!store) return 0;
     const overrides = activeProject?.skillOverrides ?? {};
@@ -866,10 +773,8 @@ export const App: React.FC = () => {
     }) => {
       setHydratingThreadIds((prev) => ({ ...prev, [threadId]: true }));
       try {
-        const engineId =
-          expectedEngine ??
-          storeThreadsRef.current.find((t) => t.id === threadId)?.engine ??
-          'pi';
+        const threadRecord = storeThreadsRef.current.find((t) => t.id === threadId);
+        const engineId = expectedEngine ?? threadRecord?.engine ?? 'pi';
 
         // Immediately paint cached messages from the local JSONL session file before spawning CLI
         const cachedRes = fresh ? null : await window.piDesktop
@@ -889,6 +794,21 @@ export const App: React.FC = () => {
                 },
               };
             });
+          }
+        }
+
+        // If the project's local folder was deleted/moved, keep historical messages readable without spawning CLI
+        if (!fresh && threadRecord?.projectId && threadRecord.projectId !== STANDALONE_CONVERSATIONS_PROJECT_ID) {
+          const latestMissing = await refreshMissingProjects();
+          if (latestMissing.has(threadRecord.projectId)) {
+            setRuntimes((prev) => ({
+              ...prev,
+              [threadId]: {
+                ...(prev[threadId] ?? createEmptyRuntimeData()),
+                loaded: true,
+              },
+            }));
+            return;
           }
         }
 
@@ -935,6 +855,7 @@ export const App: React.FC = () => {
           };
         });
       } catch (err: any) {
+        const errText = err?.message || String(err);
         setRuntimes((prev) => ({
           ...prev,
           [threadId]: {
@@ -942,13 +863,36 @@ export const App: React.FC = () => {
             loaded: true,
           },
         }));
-        showToast(`连接 CLI 引擎失败：${err?.message || String(err)}`);
+        if (/项目目录不存在/.test(errText)) {
+          void refreshMissingProjects();
+        } else {
+          showToast(`连接 CLI 引擎失败：${errText}`);
+        }
       } finally {
         setHydratingThreadIds((prev) => ({ ...prev, [threadId]: false }));
       }
     },
-    [readThreadModelState, showToast, updateEngineModelsCache]
+    [readThreadModelState, refreshMissingProjects, showToast, updateEngineModelsCache]
   );
+
+  // Refresh local project folder existence on project list changes, window focus, and gentle polling
+  useEffect(() => {
+    void refreshMissingProjects();
+  }, [store?.projects, refreshMissingProjects]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      void refreshMissingProjects();
+    };
+    window.addEventListener('focus', onFocus);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refreshMissingProjects();
+    }, 5000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(timer);
+    };
+  }, [refreshMissingProjects]);
 
   useEffect(() => {
     if (isDraftNewChat || !activeThreadId || startingFirstPrompts.current.has(activeThreadId)) return;
@@ -975,11 +919,14 @@ export const App: React.FC = () => {
 
   // Live-refresh models & provider display names immediately whenever ~/.pi/agent/*.json is saved
   useEffect(() => {
-    const onConfigUpdated = async () => {
+    const onConfigUpdated = async (event: Event) => {
       await refreshProviderDisplayNames();
+      const localScan = (event as CustomEvent).detail?.localScan;
       let shouldHydrate = false;
       const idleOtherThreadIds: string[] = [];
-      setRuntimes((prev) => {
+      // Local detection already releases idle Pi processes in the main process.
+      // Do not restart other engines or interrupt a streaming thread.
+      if (!localScan) setRuntimes((prev) => {
         for (const [tid, rt] of Object.entries(prev)) {
           if (tid === activeThreadId) {
             if (!rt.isStreaming) shouldHydrate = true;
@@ -1004,8 +951,9 @@ export const App: React.FC = () => {
 
       const latestModels = await window.piDesktop?.listAvailableModels().catch(() => null);
       if (Array.isArray(latestModels)) {
+        updateEngineModelsCache('pi', latestModels, null);
         const piThreadIds = new Set(
-          (store?.threads ?? []).filter((t) => !t.engine || t.engine === 'pi').map((t) => t.id)
+          storeThreadsRef.current.filter((t) => !t.engine || t.engine === 'pi').map((t) => t.id)
         );
         setRuntimes((prev) => {
           const next: Record<string, ThreadRuntimeData> = {};
@@ -1026,7 +974,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('pi-config-updated', onConfigUpdated);
     return () => window.removeEventListener('pi-config-updated', onConfigUpdated);
-  }, [activeThreadId, hydrateThread, refreshProviderDisplayNames]);
+  }, [activeThreadId, hydrateThread, refreshProviderDisplayNames, updateEngineModelsCache]);
 
   useEffect(() => {
     void refreshGit();
@@ -1045,9 +993,14 @@ export const App: React.FC = () => {
       if (status.state === 'stopped' || status.state === 'error') {
         setRuntimes((prev) => {
           const current = prev[status.threadId];
-          return current?.pendingDialogs.length
-            ? { ...prev, [status.threadId]: { ...current, pendingDialogs: [] } }
-            : prev;
+          if (!current) return prev;
+          if (!current.isCompacting) return current.pendingDialogs.length
+            ? { ...prev, [status.threadId]: { ...current, pendingDialogs: [] } } : prev;
+          return { ...prev, [status.threadId]: {
+            ...current, pendingDialogs: [], isCompacting: false, isStreaming: false,
+            runStartedAt: undefined, telemetry: settleTelemetry(Date.now(), current.telemetry),
+            messages: current.messages.map(m => m.isStreaming ? { ...m, isStreaming: false } : m),
+          } };
         });
       }
     });
@@ -1158,6 +1111,9 @@ export const App: React.FC = () => {
             if (sub.type === 'text_delta' && typeof sub.delta === 'string') {
               msg.text += sub.delta;
               addedChars = sub.delta.length;
+            } else if (sub.type === 'commentary_delta' || sub.type === 'commentary_end') {
+              applyCommentaryEvent(msg, sub);
+              addedChars = typeof sub.delta === 'string' ? sub.delta.length : 0;
             } else if (sub.type === 'text_end' && typeof sub.content === 'string') {
               // Avoid re-inserting commentary text that was already flushed when a tool call began.
               const trimmed = compactRunText(sub.content);
@@ -1213,21 +1169,8 @@ export const App: React.FC = () => {
               } else {
                 msg.tools = [...(msg.tools ?? []), nextTool];
               }
-              if (
-                /^(update_steps|update_plan|todo_write|todowrite|write_todos)$/i.test(
-                  String(tc.name || '')
-                ) &&
-                tc.arguments
-              ) {
-                const parsedSteps = normalizePlanSteps(
-                  tc.arguments.steps ||
-                    tc.arguments.plan ||
-                    tc.arguments.todos ||
-                    tc.arguments.entries
-                );
-                if (parsedSteps.length > 0) msg.planSteps = parsedSteps;
-              }
               appendToolStep(tc.id);
+              applyToolPlan(msg, nextTool);
             }
 
             const previous = current.telemetry;
@@ -1256,20 +1199,10 @@ export const App: React.FC = () => {
 
           case 'tool_execution_start': {
             const msg = ensureActiveAssistant();
-            // Extract checklist steps from update_steps / update_plan / TodoWrite tool calls too
-            if (
-              /^(update_steps|update_plan|todo_write|todowrite|write_todos)$/i.test(
-                String(event.toolName || '')
-              ) &&
-              event.args
-            ) {
-              const parsedSteps = normalizePlanSteps(
-                event.args.steps || event.args.plan || event.args.todos || event.args.entries
-              );
-              if (parsedSteps.length > 0) msg.planSteps = parsedSteps;
-            }
-            flushRunCommentary(msg);
             const idx = (msg.tools ?? []).findIndex((t) => t.id === event.toolCallId);
+            const curSteps = msg.steps ?? [];
+            const isNewStep = !curSteps.some((s) => s.kind === 'tool' && s.toolId === event.toolCallId);
+            if (isNewStep) flushRunCommentary(msg);
             const toolEntry: ToolActivity = {
               id: event.toolCallId,
               name: event.toolName,
@@ -1277,14 +1210,14 @@ export const App: React.FC = () => {
               status: 'running',
             };
             if (idx >= 0) {
-              msg.tools![idx] = { ...msg.tools![idx], ...toolEntry };
+              msg.tools![idx] = { ...msg.tools![idx], ...toolEntry, status: msg.tools![idx].status };
             } else {
               msg.tools = [...(msg.tools ?? []), toolEntry];
             }
-            const curSteps = msg.steps ?? [];
-            if (!curSteps.some((s) => s.kind === 'tool' && s.toolId === event.toolCallId)) {
-              msg.steps = [...curSteps, { kind: 'tool', id: `st_${event.toolCallId}`, toolId: event.toolCallId }];
+            if (isNewStep) {
+              msg.steps = [...(msg.steps ?? []), { kind: 'tool', id: `st_${event.toolCallId}`, toolId: event.toolCallId }];
             }
+            applyToolPlan(msg, toolEntry);
             const telemetry = current.telemetry && closeStreamWindow(current.telemetry);
             return { ...prev, [threadId]: { ...current, messages, telemetry } };
           }
@@ -1305,24 +1238,28 @@ export const App: React.FC = () => {
             const msg = ensureActiveAssistant();
             const idx = (msg.tools ?? []).findIndex((t) => t.id === event.toolCallId);
             const finalText = extractTextFromContent(event.result?.content);
-            if (Array.isArray(event.result?.content)) {
-              const returnedImgs = event.result.content
-                .filter((c: any) => c?.type === 'image' && typeof c.data === 'string' && c.data)
-                .map((c: any) => ({
-                  data: c.data,
-                  mimeType: c.mimeType || 'image/png',
-                }));
-              if (returnedImgs.length > 0) {
-                msg.images = [...(msg.images ?? []), ...returnedImgs];
-              }
-            }
+            const returnedImgs = Array.isArray(event.result?.content)
+              ? event.result.content
+                  .filter((c: any) => c?.type === 'image' && typeof c.data === 'string' && c.data)
+                  .map((c: any) => ({
+                    data: c.data,
+                    mimeType: c.mimeType || 'image/png',
+                  }))
+              : [];
             if (idx >= 0) {
-              msg.tools![idx] = {
+              const updatedTool: ToolActivity = {
                 ...msg.tools![idx],
                 status: event.isError ? 'error' : 'done',
                 output: finalText || msg.tools![idx].output,
                 durationMs: event.durationMs,
+                images: returnedImgs.length > 0 ? returnedImgs : msg.tools![idx].images,
               };
+              msg.tools![idx] = updatedTool;
+              if (returnedImgs.length > 0 && !isImageViewTool(updatedTool)) {
+                msg.images = [...(msg.images ?? []), ...returnedImgs];
+              }
+            } else if (returnedImgs.length > 0) {
+              msg.images = [...(msg.images ?? []), ...returnedImgs];
             }
             return { ...prev, [threadId]: { ...current, messages } };
           }
@@ -1334,9 +1271,7 @@ export const App: React.FC = () => {
               const { content, provider } = event.message;
               const lastToolIndex = lastToolBlockIndex(content);
               if (provider === 'openai-codex' || provider === 'antigravity') {
-                // These adapters emit one cumulative text block when the turn settles.
-                const finalText = extractTextFromContent(content);
-                if (finalText) msg.text = removeRunCommentaryEcho(finalText, msg.steps);
+                msg.text = extractAssistantReply(content);
               } else if (lastToolIndex >= 0 && Array.isArray(content)) {
                 msg.text = extractTextFromContent(content.slice(lastToolIndex + 1));
               } else {
@@ -1349,6 +1284,7 @@ export const App: React.FC = () => {
                 msg.timestamp = event.message.timestamp;
               }
               msg.isError = event.message.stopReason === 'error';
+              msg.truncation = truncationOf(event.message);
               msg.errorMessage = event.message.errorMessage;
               msg.modelLabel = event.message.responseModel || event.message.model || msg.modelLabel;
               if (nextTelemetry) nextTelemetry = closeStreamWindow(nextTelemetry);
@@ -1368,7 +1304,13 @@ export const App: React.FC = () => {
               };
             }
 
-            const settledTelemetry = settleTelemetry(now, current.telemetry);
+            const totalInputForCache =
+              (current.stats?.tokens?.input ?? 0) + (current.stats?.tokens?.cacheRead ?? 0);
+            const cacheHitPct =
+              totalInputForCache > 0
+                ? Math.round(((current.stats?.tokens?.cacheRead ?? 0) / totalInputForCache) * 100)
+                : undefined;
+            const settledTelemetry = settleTelemetry(now, current.telemetry, { cacheHitPct });
 
             return {
               ...prev,
@@ -1377,6 +1319,7 @@ export const App: React.FC = () => {
                 messages,
                 pendingDialogs: [],
                 isStreaming: false,
+                isCompacting: false,
                 runStartedAt: undefined,
                 telemetry: settledTelemetry,
               },
@@ -1405,17 +1348,20 @@ export const App: React.FC = () => {
           }
 
           case 'compaction_start': {
-            return { ...prev, [threadId]: { ...current, isCompacting: true } };
+            return { ...prev, [threadId]: { ...current, isCompacting: true, activeStatusText: undefined } };
           }
 
           case 'compaction_end': {
-            if (event.result?.summary) {
-              messages.push({
-                id: `compact_${Date.now()}`,
-                role: 'compaction',
-                text: event.result.summary,
-                timestamp: Date.now(),
-              });
+            if (event.result?.summary && !event.aborted) {
+              const id = `compact_${receivedAt}`;
+              const last = messages.at(-1);
+              if (last?.role === 'assistant' && last.isStreaming) {
+                messages[messages.length - 1] = {
+                  ...last, steps: [...(last.steps ?? []), { kind: 'compaction', id }],
+                };
+              } else {
+                messages.push({ id, role: 'compaction', text: '', timestamp: receivedAt });
+              }
             }
             return {
               ...prev,
@@ -1424,6 +1370,9 @@ export const App: React.FC = () => {
           }
 
           case 'extension_ui_request': {
+            if (event.method === 'setStatus' && event.statusKey === 'sigma-compaction' && current.isCompacting) {
+              return { ...prev, [threadId]: { ...current, activeStatusText: event.statusText } };
+            }
             if (
               event.method === 'confirm' ||
               event.method === 'select' ||
@@ -1619,9 +1568,13 @@ export const App: React.FC = () => {
         handleStartNewChat();
         return;
       }
+      if (missingProjectIdsRef.current.has(projectId)) {
+        showToast('该项目的本地文件夹已被删除或移动，请先右键选择「更改项目目录…」');
+        return;
+      }
       handleStartNewChat(projectId);
     },
-    [handleStartNewChat]
+    [handleStartNewChat, showToast]
   );
 
   const startResizeLeft = useCallback(
@@ -1651,29 +1604,105 @@ export const App: React.FC = () => {
   );
 
   const startResizeRight = useCallback(
-    (e: React.MouseEvent) => {
+    (e: React.MouseEvent, startedExpanded = false) => {
       e.preventDefault();
       const startX = e.clientX;
-      const startW = rightPanelWidth;
+      const containerWidth = mainCanvasRef.current?.getBoundingClientRect().width ?? 0;
+      const maxSplit = computeMaxSplitWidth(containerWidth);
+      const allowFullView = !sideChat;
+      const preFullWidth = Math.max(MIN_RIGHT_PANEL_WIDTH, Math.min(maxSplit, rightPanelWidth));
+      let currentExpanded = startedExpanded;
+      let lastSplitWidth = preFullWidth;
+      let detentEnteredAt: number | null = null;
+      let holdTimer: number | null = null;
+      let lastClientX = startX;
+
+      const clearHoldTimer = () => {
+        if (holdTimer !== null) {
+          window.clearTimeout(holdTimer);
+          holdTimer = null;
+        }
+      };
+
+      if (!startedExpanded && preFullWidth !== rightPanelWidth) {
+        setRightPanelWidth(preFullWidth);
+      }
       setResizingPane('right');
+      setRightResizeDetent(null);
       document.body.style.cursor = 'col-resize';
 
-      const onMove = (ev: MouseEvent) => {
-        const next = Math.min(620, Math.max(260, startW - (ev.clientX - startX)));
-        setRightPanelWidth(next);
+      const applyMove = (clientX: number) => {
+        lastClientX = clientX;
+        const now = performance.now();
+        const rawWidth = preFullWidth - (clientX - startX);
+        if (!startedExpanded && !currentExpanded) {
+          if (rawWidth > maxSplit) {
+            if (detentEnteredAt === null) detentEnteredAt = now;
+          } else {
+            detentEnteredAt = null;
+            clearHoldTimer();
+          }
+        }
+        const holdElapsedMs = detentEnteredAt !== null ? now - detentEnteredAt : 0;
+        const step = stepRightPanelResize({
+          startWidth: preFullWidth,
+          deltaX: clientX - startX,
+          containerWidth,
+          allowFullView,
+          startedExpanded,
+          wasExpanded: currentExpanded,
+          detentHoldElapsedMs: holdElapsedMs,
+        });
+        currentExpanded = step.expanded;
+        setRightPanelExpanded(step.expanded);
+        setRightResizeDetent(step.detentDirection);
+        if (!step.expanded) {
+          lastSplitWidth = step.width;
+          setRightPanelWidth(step.width);
+          if (
+            !startedExpanded &&
+            allowFullView &&
+            rawWidth >= maxSplit + step.expandDetentPx &&
+            detentEnteredAt !== null &&
+            holdElapsedMs < FULL_VIEW_DETENT_HOLD_MS
+          ) {
+            if (holdTimer === null) {
+              const remainingMs = Math.max(16, Math.ceil(FULL_VIEW_DETENT_HOLD_MS - holdElapsedMs));
+              holdTimer = window.setTimeout(() => {
+                holdTimer = null;
+                applyMove(lastClientX);
+              }, remainingMs);
+            }
+          } else {
+            clearHoldTimer();
+          }
+        } else {
+          clearHoldTimer();
+        }
       };
-      const onUp = (ev: MouseEvent) => {
-        const finalW = Math.min(620, Math.max(260, startW - (ev.clientX - startX)));
-        localStorage.setItem('pi-desk:right-width', String(finalW));
+
+      const onMove = (ev: MouseEvent) => applyMove(ev.clientX);
+      const onUp = () => {
+        clearHoldTimer();
         setResizingPane(null);
+        setRightResizeDetent(null);
         document.body.style.cursor = '';
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('blur', onUp);
+        if (currentExpanded) {
+          setRightPanelWidth(preFullWidth);
+          localStorage.setItem('pi-desk:right-width', String(preFullWidth));
+        } else {
+          setRightPanelWidth(lastSplitWidth);
+          localStorage.setItem('pi-desk:right-width', String(lastSplitWidth));
+        }
       };
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
+      window.addEventListener('blur', onUp);
     },
-    [rightPanelWidth]
+    [rightPanelWidth, sideChat]
   );
 
   const openSettingsAt = useCallback((tab: CodexSettingsTab = 'account') => {
@@ -2236,7 +2265,8 @@ export const App: React.FC = () => {
       });
     } catch (err: any) {
       if (startFresh?.pending.cancelled) return;
-      showToast(`发送失败：${err?.message || String(err)}`);
+      const reason = String(err?.message || err).replace(/^Error invoking remote method 'pi:rpc': (?:Error: )?/, '');
+      showToast(reason);
       setRuntimes((prev) => {
         const cur = prev[threadId] ?? createEmptyRuntimeData();
         return {
@@ -2244,6 +2274,7 @@ export const App: React.FC = () => {
           [threadId]: {
             ...cur,
             isStreaming: false,
+            isCompacting: false,
             runStartedAt: undefined,
             preparingPrompt: false,
             telemetry: settleTelemetry(Date.now(), cur.telemetry),
@@ -2254,7 +2285,7 @@ export const App: React.FC = () => {
                 role: 'assistant',
                 text: '',
                 isError: true,
-                errorMessage: err?.message || String(err),
+                errorMessage: reason,
                 timestamp: Date.now(),
               },
             ],
@@ -2271,6 +2302,44 @@ export const App: React.FC = () => {
     mediaOverride?: MediaSendOverride
   ): boolean | Promise<void> => {
     if (!isDraftNewChat && activeThreadId && startingFirstPrompts.current.has(activeThreadId)) return false;
+
+    const parsedSlash = parseBuiltinSlashCommand(text);
+    if (parsedSlash) {
+      if (parsedSlash.kind === 'btw') {
+        openSideChat('', parsedSlash.arg || undefined);
+        return true;
+      }
+      if (parsedSlash.kind === 'compact') {
+        if (activeThreadId) void handleCompact();
+        else showToast('请先进入一个对话再压缩上下文');
+        return true;
+      }
+      if (parsedSlash.kind === 'review') {
+        void handleOpenCodeReview(parsedSlash.arg);
+        return true;
+      }
+      if (parsedSlash.kind === 'schedule-view') {
+        setActiveSection('automations');
+        showToast('已打开自动化计划，也可输入 /schedule + 任务说明让助手直接创建');
+        return true;
+      }
+      if (parsedSlash.enableAgentTeam && !store?.settings.agentTeamEnabled) {
+        setStore((prev) =>
+          prev
+            ? { ...prev, settings: { ...prev.settings, agentTeamEnabled: true } }
+            : prev
+        );
+        void window.piDesktop?.updateSettings({ agentTeamEnabled: true });
+        showToast('已为 /teamwork 自动开启智能体团队协作');
+      }
+    }
+
+    const effectiveText = parsedSlash?.expandedPrompt ?? text;
+    const resolvedEffectiveText = resolveThreadMentionsInPrompt(effectiveText, store?.threads ?? []);
+    const pendingComments = diffCommentsByThread[attachmentDraftKey] ?? EMPTY_DIFF_COMMENTS;
+    const combinedUserText = pendingComments.length > 0
+      ? formatDiffCommentsForPrompt(pendingComments, resolvedEffectiveText)
+      : resolvedEffectiveText;
     const mediaDirective = parseMediaDirective(text, mediaOverride);
     if (isDraftNewChat || !activeThreadId || !activeThread) {
       if (creatingDraftRequest.current) return false;
@@ -2286,11 +2355,19 @@ export const App: React.FC = () => {
         showToast('请先在上方选择「独立对话」或一个本地项目');
         return false;
       }
+      if (missingProjectIdsRef.current.has(targetProjId)) {
+        showToast('该项目的本地文件夹已被删除或移动，请先更换目录或选择其他项目');
+        return false;
+      }
 
       const request = Symbol();
       creatingDraftRequest.current = request;
+      if (pendingComments.length > 0) {
+        setDiffCommentsByThread((prev) => ({ ...prev, [attachmentDraftKey]: EMPTY_DIFF_COMMENTS }));
+      }
       return (async () => {
-        const autoTitle = text.trim().replace(/\s+/g, ' ').slice(0, 34) || '新对话';
+        const autoTitle =
+          (text.trim() || combinedUserText).replace(/\s+/g, ' ').slice(0, 34) || '新对话';
         let created: ThreadItem;
         try {
           const thread = await window.piDesktop?.createThread(targetProjId, autoTitle, draftPermissionMode, draftEngine);
@@ -2301,6 +2378,9 @@ export const App: React.FC = () => {
             creatingDraftRequest.current = null;
             setDraftNewChatText((current) => current || text);
             setAttachmentsByThread((prev) => prev['']?.length ? prev : { ...prev, '': attachments });
+            if (pendingComments.length > 0) {
+              setDiffCommentsByThread((prev) => prev['']?.length ? prev : { ...prev, '': pendingComments });
+            }
           }
           showToast(`发送失败：${err?.message || String(err)}`);
           return;
@@ -2341,7 +2421,7 @@ export const App: React.FC = () => {
           .filter((a) => a.kind === 'file' && a.path)
           .map((a) => `@${a.path}`)
           .join(' ');
-        const fullMessage = [fileRefs, text].filter(Boolean).join('\n').trim();
+        const fullMessage = [fileRefs, combinedUserText].filter(Boolean).join('\n').trim();
         const images = attachments
           .filter((a) => a.kind === 'image' && a.base64)
           .map((a) => ({ type: 'image', data: a.base64!, mimeType: a.mimeType || 'image/png' }));
@@ -2360,12 +2440,15 @@ export const App: React.FC = () => {
       })();
     }
 
+    if (pendingComments.length > 0) {
+      setDiffCommentsByThread((prev) => ({ ...prev, [attachmentDraftKey]: EMPTY_DIFF_COMMENTS }));
+    }
     return (async () => {
       const fileRefs = attachments
         .filter((a) => a.kind === 'file' && a.path)
         .map((a) => `@${a.path}`)
         .join(' ');
-      const fullMessage = [fileRefs, text].filter(Boolean).join('\n').trim();
+      const fullMessage = [fileRefs, combinedUserText].filter(Boolean).join('\n').trim();
       const images = attachments
         .filter((a) => a.kind === 'image' && a.base64)
         .map((a) => ({ type: 'image', data: a.base64!, mimeType: a.mimeType || 'image/png' }));
@@ -2374,8 +2457,9 @@ export const App: React.FC = () => {
         ? executeMediaGenerationInThread(activeThreadId, fullMessage, attachments, mediaDirective)
         : sendThreadPrompt(activeThreadId, fullMessage, images, streamingBehavior);
 
-      if (activeThread.title === '新对话' && text.trim() && !streamingBehavior) {
-        const autoTitle = text.trim().replace(/\s+/g, ' ').slice(0, 34);
+      if (activeThread.title === '新对话' && (text.trim() || pendingComments.length > 0) && !streamingBehavior) {
+        const autoTitle =
+          (text.trim() || combinedUserText).replace(/\s+/g, ' ').slice(0, 34) || '新对话';
         void window.piDesktop?.updateThread(activeThread.id, { title: autoTitle })
           .then(() => {
             void refreshStore();
@@ -2387,6 +2471,25 @@ export const App: React.FC = () => {
     })();
   };
 
+  const handleSendDiffComments = (subset?: DiffReviewComment[]) => {
+    const targetComments = subset ?? currentDiffComments;
+    if (targetComments.length === 0) return;
+    const sentIds = new Set(targetComments.map((c) => c.id));
+    setDiffCommentsByThread((prev) => ({
+      ...prev,
+      [attachmentDraftKey]: (prev[attachmentDraftKey] ?? EMPTY_DIFF_COMMENTS).filter(
+        (c) => !sentIds.has(c.id)
+      ),
+    }));
+    const prompt = formatDiffCommentsForPrompt(targetComments);
+    if (!isDraftNewChat && activeThreadId && activeThread) {
+      const behavior = runtimes[activeThreadId]?.isStreaming ? 'steer' : undefined;
+      void sendThreadPrompt(activeThreadId, prompt, [], behavior);
+      return;
+    }
+    void handleSend(prompt, []);
+  };
+
   const addQuoteToChat = (text: string) => {
     const quote = text.split('\n').map((line) => `> ${line}`).join('\n');
     const append = (draft: string) => `${draft.trimEnd()}${draft.trim() ? '\n\n' : ''}${quote}\n\n`;
@@ -2395,16 +2498,20 @@ export const App: React.FC = () => {
     setComposerFocusSignal((value) => value + 1);
   };
 
-  const openSideChat = (text: string) => {
+  const openSideChat = (text: string, initialQuestion?: string) => {
     const engine = activeThread?.engine ?? draftEngine;
     const model = activeThreadId ? runtimes[activeThreadId]?.currentModel : null;
     setRightPanelExpanded(false);
-    setSideChat({
+    const nextChat = {
       id: ++sideChatId.current,
       quote: text,
       engine,
       preference: model ? { model: { provider: model.provider, id: model.id } } : recentChatPreferences.byEngine[engine],
-    });
+    };
+    setSideChat(nextChat);
+    if (initialQuestion?.trim()) {
+      void sendSideChat(nextChat, initialQuestion.trim());
+    }
   };
 
   const sendSideChat = async (chat: NonNullable<typeof sideChat>, question: string) => {
@@ -2420,9 +2527,12 @@ export const App: React.FC = () => {
     setStore((previous) => previous && !previous.threads.some((item) => item.id === thread.id)
       ? { ...previous, threads: [thread, ...previous.threads] } : previous);
     setSideChat((previous) => previous?.id === chat.id ? { ...previous, threadId: thread.id } : previous);
-    const quote = chat.quote.split('\n').map((line) => `> ${line}`).join('\n');
+    const trimmedQuote = chat.quote.trim();
+    const firstPrompt = trimmedQuote
+      ? `${trimmedQuote.split('\n').map((line) => `> ${line}`).join('\n')}\n\n${question}`
+      : question;
     try {
-      await sendThreadPrompt(thread.id, `${quote}\n\n${question}`, [], undefined, {
+      await sendThreadPrompt(thread.id, firstPrompt, [], undefined, {
         engine: thread.engine ?? chat.engine, pending, preference: chat.preference, title,
       });
     } finally {
@@ -2574,7 +2684,7 @@ export const App: React.FC = () => {
   const handleSelectModel = async (provider: string, modelId: string) => {
     const chosen = { provider, id: modelId };
     if (isDraftNewChat || !activeThreadId) {
-      rememberChatPreference(draftEngine, { model: chosen });
+      rememberChatPreference(draftEngine, { model: chosen, thinkingLevel: sameChatModel(chosen, draftPreference?.model) ? draftPreference?.thinkingLevel : undefined });
       return;
     }
     const engine = activeThread?.engine ?? 'pi';
@@ -2584,11 +2694,12 @@ export const App: React.FC = () => {
         provider,
         modelId,
       });
-      const [stateRes, levelsRes] = await Promise.all([
+      const [stateRes, levelsRes, statsRes] = await Promise.all([
         window.piDesktop?.rpcCommand(activeThreadId, { type: 'get_state' }).catch(() => null),
         window.piDesktop
           ?.rpcCommand(activeThreadId, { type: 'get_available_thinking_levels' })
           .catch(() => null),
+        engine === 'pi' ? window.piDesktop?.rpcCommand(activeThreadId, { type: 'get_session_stats' }).catch(() => null) : null,
       ]);
       setRuntimes((prev) => {
         const cur = prev[activeThreadId] ?? createEmptyRuntimeData();
@@ -2603,16 +2714,17 @@ export const App: React.FC = () => {
           ? levelsRes.levels
           : undefined;
         const resolvedLevels =
-          rawLevels && rawLevels.length > 1
+          rawLevels?.length
             ? rawLevels
             : supportsReasoning
               ? ['off', 'minimal', 'low', 'medium', 'high']
-              : rawLevels ?? ['off'];
+              : ['off'];
         return {
           ...prev,
           [activeThreadId]: {
             ...cur,
             currentModel: nextModel,
+            stats: statsRes ?? cur.stats,
             thinkingLevel: stateRes?.thinkingLevel ?? cur.thinkingLevel,
             availableThinkingLevels: resolvedLevels,
           },
@@ -3098,6 +3210,17 @@ export const App: React.FC = () => {
       }}
       onNotify={showToast}
     >
+    <FileContextMenu
+      onOpenFileInPanel={async (filePath, line) => {
+        const opened = await rightPanelRef.current?.openLocalFile(filePath, line);
+        if (!opened) return false;
+        setSideChat(null);
+        setRightPanelTab('newtab');
+        setRightPanelOpen(true);
+        return true;
+      }}
+      onNotify={showToast}
+    >
     <div className="app-shell">
       <TitleBar
         sidebarOpen={sidebarOpen}
@@ -3122,6 +3245,7 @@ export const App: React.FC = () => {
 
       <div className="workspace-body">
         <IconRail
+          updateVersion={updateVersion}
           activeSection={activeSection}
           onSelectSection={(sec) => {
             if (sec === 'plugins') {
@@ -3151,11 +3275,7 @@ export const App: React.FC = () => {
             onSelectTab={(tab) => setSettingsTab(tab)}
             searchQuery={settingsSearch}
             onSearchChange={setSettingsSearch}
-            userDisplayName={store?.settings.userDisplayName ?? 'Workspace'}
-            userInitials={
-              Array.from((store?.settings.userDisplayName ?? 'Workspace').trim())[0]?.toUpperCase() ||
-              'Σ'
-            }
+            {...profile}
             enabledSkillsCount={enabledSkillsCount}
             archivedThreadsCount={store?.threads.filter((t) => Boolean(t.archived)).length ?? 0}
             agentTeamEnabled={Boolean(store?.settings.agentTeamEnabled)}
@@ -3189,6 +3309,7 @@ export const App: React.FC = () => {
             activeSection={activeSection}
             streamingThreadIds={streamingThreadIds}
             completedThreadIds={completedThreadIds}
+            missingProjectIds={missingProjectIds}
             enabledPluginCount={enabledPluginCount}
             renameRequest={renameRequest}
             searchRequested={sidebarSearchRequested}
@@ -3220,6 +3341,7 @@ export const App: React.FC = () => {
               if (!picked) return;
               const updated = await window.piDesktop?.updateProject(id, { path: picked });
               await refreshStore();
+              await refreshMissingProjects();
               if (updated) {
                 showToast(`已切换项目目录：${updated.path}`);
               }
@@ -3247,7 +3369,7 @@ export const App: React.FC = () => {
 
         {sidebarOpen && (
           <div
-            className={`pane-resizer ${resizingPane === 'left' ? 'dragging' : ''}`}
+            className={`pane-resizer is-left-seam ${resizingPane === 'left' ? 'dragging' : ''}`}
             onMouseDown={startResizeLeft}
             onDoubleClick={() => {
               setSidebarWidth(264);
@@ -3257,7 +3379,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        <main className="main-canvas">
+        <main ref={mainCanvasRef} className="main-canvas">
           {activeSection === 'plugins' && store ? (
             <PluginsView
               tab={extensionsTab}
@@ -3284,6 +3406,7 @@ export const App: React.FC = () => {
             />
           ) : activeSection === 'settings' && store ? (
             <SettingsView
+              updateVersion={updateVersion}
               activeTab={settingsTab}
               onSelectTab={(tab) => setSettingsTab(tab)}
               extensionsTab={extensionsTab}
@@ -3352,7 +3475,23 @@ export const App: React.FC = () => {
               {!(rightPanelOpen && rightPanelExpanded && !sideChat) && (
                 <ChatView
                   project={activeProject}
+                  projectMissing={Boolean(
+                    activeProject &&
+                      activeProject.id !== STANDALONE_CONVERSATIONS_PROJECT_ID &&
+                      missingProjectIds.has(activeProject.id)
+                  )}
+                  onChangeProjectFolder={async (id) => {
+                    const picked = await window.piDesktop?.pickProjectFolder();
+                    if (!picked) return;
+                    const updated = await window.piDesktop?.updateProject(id, { path: picked });
+                    await refreshStore();
+                    await refreshMissingProjects();
+                    if (updated) {
+                      showToast(`已切换项目目录：${updated.path}`);
+                    }
+                  }}
                   thread={activeThread}
+                  allThreads={store?.threads ?? []}
                   isDraftNewChat={isDraftNewChat}
                   projects={store?.projects ?? []}
                   cliProviders={store?.settings.cliProviders}
@@ -3386,6 +3525,8 @@ export const App: React.FC = () => {
                   queuedMessageMode={store?.settings.queuedMessageMode ?? 'steer'}
                   sendMessageShortcut={store?.settings.sendMessageShortcut ?? 'enter'}
                   conversationSteps={normalizeAppearance(store?.settings.appearance).conversationSteps}
+                  telemetryEnabled={normalizeAppearance(store?.settings.appearance).telemetryEnabled}
+                  telemetryMode={normalizeAppearance(store?.settings.appearance).telemetryMode}
                   onToggleAgentTeam={async (enabled) => {
                     setStore((prev) =>
                       prev
@@ -3403,6 +3544,9 @@ export const App: React.FC = () => {
                   }
                   attachments={attachmentsByThread[attachmentDraftKey] ?? EMPTY_ATTACHMENTS}
                   setAttachments={setDraftAttachments}
+                  diffComments={currentDiffComments}
+                  onRemoveDiffComment={handleDeleteDiffComment}
+                  onClearDiffComments={handleClearDiffComments}
                   onDraftChange={(val) => {
                     if (isDraftNewChat) {
                       setDraftNewChatText(val);
@@ -3441,7 +3585,7 @@ export const App: React.FC = () => {
                     if (tab) {
                       if (tab === 'changes') {
                         setReviewSelection(null);
-                        setSelectedDiffFile(null);
+                        setDiffSelection({ file: null });
                         setReviewSource(turnReviews.length || !gitState?.isGitRepo ? 'turn' : 'git');
                       }
                       setRightPanelTab(tab);
@@ -3454,11 +3598,11 @@ export const App: React.FC = () => {
                       });
                     }
                   }}
-                  onOpenChangedFileDiff={(filePath, recordId) => {
+                  onOpenChangedFileDiff={(filePath, recordId, line) => {
                     setSideChat(null);
                     setReviewSelection(recordId && activeThreadId ? { threadId: activeThreadId, recordId } : null);
                     setReviewSource(recordId ? 'turn' : 'git');
-                    setSelectedDiffFile(filePath);
+                    setDiffSelection({ file: filePath, line });
                     setGitReviewRequest((request) => request + 1);
                     setRightPanelTab('changes');
                     setRightPanelOpen(true);
@@ -3467,6 +3611,9 @@ export const App: React.FC = () => {
                   codeReviewDialog={activeCodeReviewFlow?.request ?? null}
                   onOpenCodeReview={(instructions) => void handleOpenCodeReview(instructions)}
                   onSend={handleSend}
+                  onContinueText={activeThreadId && store && !store.settings.disableExtensions && !activeThread?.codeReview
+                    ? () => void sendThreadPrompt(activeThreadId, CONTINUE_TEXT, [])
+                    : undefined}
                   onAbort={handleAbort}
                   onClearQueue={handleClearQueue}
                   onChangePermissionMode={handleChangePermissionMode}
@@ -3503,15 +3650,36 @@ export const App: React.FC = () => {
 
               {(sideChat || (rightPanelOpen && !rightPanelExpanded)) && (
                 <div
-                  className={`pane-resizer ${resizingPane === 'right' ? 'dragging' : ''}`}
+                  className={`pane-resizer ${resizingPane === 'right' ? 'dragging' : ''} ${
+                    resizingPane === 'right' && rightResizeDetent === 'expand' ? 'at-detent' : ''
+                  }`}
                   style={{ margin: '0 -4px' }}
-                  onMouseDown={startResizeRight}
+                  onMouseDown={(e) => startResizeRight(e, false)}
                   onDoubleClick={() => {
                     setRightPanelWidth(340);
                     localStorage.setItem('pi-desk:right-width', '340');
                   }}
-                  title="左右拖拽调整右侧面板宽度，双击恢复默认"
-                />
+                  title="左右拖拽调整右侧面板宽度，拖到底继续左拉可铺满，双击恢复默认"
+                >
+                  {resizingPane === 'right' && rightResizeDetent === 'expand' && (
+                    <span className="pane-resizer-detent-pill">继续向左拖铺满</span>
+                  )}
+                </div>
+              )}
+
+              {rightPanelOpen && rightPanelExpanded && !sideChat && (
+                <div
+                  className={`pane-resizer is-full-view-edge ${resizingPane === 'right' ? 'dragging' : ''} ${
+                    resizingPane === 'right' && rightResizeDetent === 'restore' ? 'at-detent' : ''
+                  }`}
+                  onMouseDown={(e) => startResizeRight(e, true)}
+                  onDoubleClick={() => setRightPanelExpanded(false)}
+                  title="向右拖拽或双击恢复分屏视图"
+                >
+                  {resizingPane === 'right' && rightResizeDetent === 'restore' && (
+                    <span className="pane-resizer-detent-pill is-restore">继续向右拖分屏</span>
+                  )}
+                </div>
               )}
 
               <RightPanel
@@ -3525,6 +3693,9 @@ export const App: React.FC = () => {
                   quote={sideChat.quote}
                   runtime={sideChat.threadId ? runtimes[sideChat.threadId] : undefined}
                   onSend={(question) => sendSideChat(sideChat, question)}
+                  onContinueText={sideChat.threadId && sideChat.engine === 'pi' && store && !store.settings.disableExtensions
+                    ? () => void sendThreadPrompt(sideChat.threadId!, CONTINUE_TEXT, [])
+                    : undefined}
                   onAbort={() => void abortThread(sideChat.threadId ?? null)}
                   onRespond={(response) => respondToThreadDialog(sideChat.threadId ?? null, response)}
                   onCopy={copyChatText}
@@ -3549,16 +3720,24 @@ export const App: React.FC = () => {
                 gitBranch={gitState?.branch ?? ''}
                 gitFiles={gitState?.files ?? EMPTY_GIT_FILES}
                 turnFiles={selectedTurnReview?.files ?? EMPTY_GIT_FILES}
+                turnReviews={turnReviews}
                 turnReviewId={requestedReviewId ?? selectedTurnReview?.id}
                 historicalTurnReview={Boolean(requestedReviewId && requestedReviewId !== turnReviews.at(-1)?.id)}
                 reviewSource={reviewSource}
                 onChangeReviewSource={(src) => {
                   setReviewSource(src);
-                  setSelectedDiffFile(null);
+                  setDiffSelection({ file: null });
                 }}
-                selectedDiffFile={selectedDiffFile}
+                onSelectTurnReview={(recordId) => {
+                  setReviewSource('turn');
+                  setReviewSelection(activeThreadId ? { threadId: activeThreadId, recordId } : null);
+                  setDiffSelection({ file: null });
+                  setGitReviewRequest((request) => request + 1);
+                }}
+                selectedDiffFile={diffSelection.file}
+                selectedDiffLine={diffSelection.line}
                 gitReviewRequest={gitReviewRequest}
-                onSelectDiffFile={setSelectedDiffFile}
+                onSelectDiffFile={(file) => setDiffSelection({ file })}
                 onRefreshGit={() => {
                   void refreshGit();
                   if (activeThreadId && !isDraftNewChat) {
@@ -3581,6 +3760,13 @@ export const App: React.FC = () => {
                 }}
                 onFork={handleFork}
                 status={currentStatus}
+                commentAuthor={profile}
+                diffComments={currentDiffComments}
+                onAddDiffComment={handleAddDiffComment}
+                onUpdateDiffComment={handleUpdateDiffComment}
+                onDeleteDiffComment={handleDeleteDiffComment}
+                onClearDiffComments={handleClearDiffComments}
+                onSendDiffComments={handleSendDiffComments}
               />
             </>
           )}
@@ -3716,6 +3902,7 @@ export const App: React.FC = () => {
 
       {toast && <div className="toast-banner">{toast}</div>}
     </div>
+    </FileContextMenu>
     </ImageContextMenu>
   );
 };

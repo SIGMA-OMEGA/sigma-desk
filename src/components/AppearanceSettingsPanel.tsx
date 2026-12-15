@@ -171,6 +171,42 @@ export const AppearanceSettingsPanel: React.FC<AppearanceSettingsPanelProps> = (
             </div>
           </div>
         </div>
+
+        <div className="codex-setting-row">
+          <div className="codex-setting-meta">
+            <div className="codex-setting-title">会话统计</div>
+            <div className="codex-setting-desc">选择聊天输入区吞吐速度、缓存命中与 Token 用量的展示方式</div>
+          </div>
+          <div className="codex-setting-control">
+            <div className="appearance-segmented" role="group" aria-label="会话统计">
+              {(
+                [
+                  { id: 'off', label: '关闭' },
+                  { id: 'compact', label: '仪表' },
+                  { id: 'bar', label: '摘要条' },
+                ] as const
+              ).map((opt) => {
+                const active = opt.id === 'off'
+                  ? !cfg.telemetryEnabled
+                  : cfg.telemetryEnabled && cfg.telemetryMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={active ? 'active' : ''}
+                    onClick={() =>
+                      opt.id === 'off'
+                        ? update({ telemetryEnabled: false })
+                        : update({ telemetryEnabled: true, telemetryMode: opt.id })
+                    }
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* 外观 */}

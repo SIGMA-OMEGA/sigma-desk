@@ -1149,11 +1149,11 @@ export function MediaModelsManager({
                 <span className="pi-acc-header-left">
                   <span className="pi-acc-name">{group.name}</span>
                   <span className="pi-acc-badge">{group.models.length} 模型</span>
-                  <span className="pi-acc-host">
-                    {group.connectionMode === 'reuse' && group.reuseChatProviderId
-                      ? `复用 ${chatProviders[group.reuseChatProviderId]?.name || group.reuseChatProviderId}`
-                      : group.baseUrl}
-                  </span>
+                  {group.connectionMode === 'reuse' && group.reuseChatProviderId && (
+                    <span className="pi-acc-host">
+                      复用 {chatProviders[group.reuseChatProviderId]?.name || group.reuseChatProviderId}
+                    </span>
+                  )}
                 </span>
                 <ChevronDown size={15} aria-hidden="true" />
               </button>

@@ -2,11 +2,13 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { AppStore } from './store';
+import { getSafeNeutralCwd, terminateChildProcessTree } from './process-utils';
 import type { PiEventPayload, PiStatusPayload } from './pi-rpc';
 import type { BrowserToolLaunch } from './browser-protocol';
 import type { CliProviderConfig, PermissionMode, PiRuntimeStatus, UserQuestion } from './types';
 
 import { normalizeUserQuestions, readQuestionAnswers } from './user-question';
+import { ExternalTurnContent, LIVE_PROGRESS_INSTRUCTIONS } from './external-turn-content';
 import {
   appendLocalSessionMessage,
   findProviderConfig,
@@ -46,6 +48,8 @@ interface CodexToolState {
   output: string;
   startedAt: number;
   finished: boolean;
+  isError?: boolean;
+  durationMs?: number;
 }
 
 interface CodexRuntime {
@@ -68,16 +72,13 @@ interface CodexRuntime {
   codexThreadId: string | null;
   activeTurnId: string | null;
   injectedSkillsSignature: string;
-  sentProgressHint: boolean;
-  currentAgentItemStreamed: boolean;
   availableModels: CodexModelItem[];
   currentModel: CodexModelItem | null;
   thinkingLevel: string;
   availableThinkingLevels: string[];
   isStreaming: boolean;
   // Current turn buffers
-  turnText: string;
-  turnThinking: string;
+  turnContent: ExternalTurnContent;
   turnTools: Map<string, CodexToolState>;
   // Session stats
   userMessages: number;
@@ -395,23 +396,38 @@ export class CodexRpcManager {
     ok: boolean;
     agentName?: string;
     version?: string;
-    modelsCount?: number;
+    detail?: string;
     error?: string;
   }> {
-    const res = await this.runOneShotAppServer(provider, 'model/list', { limit: 100 }, 12000);
+    const res = await this.runOneShotAppServer(provider, 'account/read', { refreshToken: false }, 7000);
     if (!res.ok) {
-      return { ok: false, error: res.error };
+      return { ok: false, error: '无法读取 Codex CLI 账号状态，请检查本机 Codex 配置。' };
     }
-    const models = Array.isArray(res.result?.data)
-      ? res.result.data
-      : Array.isArray(res.result?.models)
-        ? res.result.models
-        : [];
+    const accountType = res.result?.account?.type;
+    const requiresAuth = res.result?.requiresOpenaiAuth;
+    if (requiresAuth !== false && !accountType) {
+      return { ok: false, error: 'Codex CLI 尚未登录。请先登录账号或配置 API Key。' };
+    }
+
+    let detail = '本机 Codex 已连接 · 模型请求时验证服务';
+    if (accountType === 'chatgpt') {
+      const rateLimits = await this.runOneShotAppServer(provider, 'account/rateLimits/read', {}, 8000);
+      if (!rateLimits.ok) {
+        const refused = /\b401\b|unauthorized|invalid token|token.*expired|refresh token.*(?:failed|invalid|expired)|not logged in/i.test(rateLimits.error ?? '');
+        return {
+          ok: false,
+          error: refused ? 'ChatGPT 凭据未通过服务验证，请重新登录。' : '已读取本机登录状态，暂时无法验证 ChatGPT 服务连接。',
+        };
+      }
+      detail = 'ChatGPT 服务已通过验证';
+    } else if (accountType === 'apiKey') {
+      detail = '本机 Codex 已连接 · API Key 在模型请求时验证';
+    }
     return {
       ok: true,
       agentName: 'Codex App Server',
       version: res.userAgent || 'Codex App Server',
-      modelsCount: models.length,
+      detail,
     };
   }
 
@@ -458,7 +474,7 @@ export class CodexRpcManager {
     }
 
     const proc = spawn(spec.command, [...spec.prefixArgs, 'app-server', ...overrides], {
-      cwd: project.path,
+      cwd: getSafeNeutralCwd(),
       shell: spec.shell,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -489,15 +505,12 @@ export class CodexRpcManager {
       codexThreadId: null,
       activeTurnId: null,
       injectedSkillsSignature: '',
-      sentProgressHint: false,
-      currentAgentItemStreamed: false,
       availableModels: [],
       currentModel: null,
       thinkingLevel: 'medium',
       availableThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
       isStreaming: false,
-      turnText: '',
-      turnThinking: '',
+      turnContent: new ExternalTurnContent(),
       turnTools: new Map(),
       userMessages: cachedMsgs.filter((m) => m?.role === 'user').length,
       assistantMessages: cachedMsgs.filter((m) => m?.role === 'assistant').length,
@@ -816,13 +829,12 @@ export class CodexRpcManager {
       case 'item/agentMessage/delta': {
         const delta = String(params.delta ?? params.textDelta ?? '');
         if (delta) {
-          rt.currentAgentItemStreamed = true;
-          rt.turnText += delta;
+          const itemId = String(params.itemId ?? 'agent_message');
           this.onEvent({
             threadId: rt.threadId,
             event: {
               type: 'message_update',
-              assistantMessageEvent: { type: 'text_delta', delta },
+              assistantMessageEvent: rt.turnContent.appendText(delta, itemId),
             },
           });
         }
@@ -833,7 +845,7 @@ export class CodexRpcManager {
       case 'item/reasoning/textDelta': {
         const delta = String(params.delta ?? params.textDelta ?? '');
         if (delta) {
-          rt.turnThinking += delta;
+          rt.turnContent.appendThinking(delta);
           this.onEvent({
             threadId: rt.threadId,
             event: {
@@ -889,10 +901,11 @@ export class CodexRpcManager {
         if (!item || typeof item !== 'object') break;
         const itemType = String(item.type || '');
         if (itemType === 'agentMessage') {
-          rt.currentAgentItemStreamed = false;
+          rt.turnContent.startMessage(String(item.id ?? 'agent_message'), item.phase);
           break;
         }
         const isImageGen = /image[_-]?gen|generate[_-]?image|imageCreation/i.test(itemType);
+        const isImageView = /^(?:imageView|localImageView|viewImage|image_view|view_image)$/i.test(itemType);
         if (
           itemType === 'commandExecution' ||
           itemType === 'fileChange' ||
@@ -901,32 +914,40 @@ export class CodexRpcManager {
           itemType === 'dynamicToolCall' ||
           itemType === 'customToolCall' ||
           itemType === 'toolCall' ||
+          isImageView ||
           isImageGen
         ) {
           const id = String(item.id || `codex_item_${Date.now()}`);
+          if (rt.turnTools.has(id)) break;
           const name = isImageGen
             ? 'image_generation'
-            : itemType === 'commandExecution'
-              ? 'bash'
-              : itemType === 'fileChange'
-                ? 'edit'
-                : itemType === 'mcpToolCall'
-                  ? String(item.tool || item.server || 'mcp')
-                  : itemType === 'webSearch'
-                    ? 'web_search'
-                    : String(item.tool || item.name || itemType);
+            : isImageView
+              ? 'view_image'
+              : itemType === 'commandExecution'
+                ? 'bash'
+                : itemType === 'fileChange'
+                  ? 'edit'
+                  : itemType === 'mcpToolCall'
+                    ? String(item.tool || item.server || 'mcp')
+                    : itemType === 'webSearch'
+                      ? 'web_search'
+                      : String(item.tool || item.name || itemType);
           const args = isImageGen
             ? {
                 prompt: item.prompt || item.revisedPrompt || '',
                 size: item.size || '',
               }
-            : itemType === 'commandExecution'
-              ? { command: item.command || '' }
-              : itemType === 'fileChange'
-                ? { changes: item.changes ?? [] }
-                : itemType === 'mcpToolCall' || itemType === 'dynamicToolCall' || itemType === 'customToolCall' || itemType === 'toolCall'
-                  ? item.arguments ?? item.input ?? {}
-                  : { query: item.query || '' };
+            : isImageView
+              ? {
+                  path: item.path || item.filePath || item.imagePath || item.file || '',
+                }
+              : itemType === 'commandExecution'
+                ? { command: item.command || '' }
+                : itemType === 'fileChange'
+                  ? { changes: item.changes ?? [] }
+                  : itemType === 'mcpToolCall' || itemType === 'dynamicToolCall' || itemType === 'customToolCall' || itemType === 'toolCall'
+                    ? item.arguments ?? item.input ?? {}
+                    : { query: item.query || '' };
           const toolState: CodexToolState = {
             id,
             name,
@@ -936,6 +957,7 @@ export class CodexRpcManager {
             finished: false,
           };
           rt.turnTools.set(id, toolState);
+          rt.turnContent.addTool(toolState);
           rt.toolCalls += 1;
           this.onEvent({
             threadId: rt.threadId,
@@ -975,15 +997,19 @@ export class CodexRpcManager {
         const item = params.item;
         if (!item || typeof item !== 'object') break;
         const itemType = String(item.type || '');
-        if (itemType === 'agentMessage' && typeof item.text === 'string' && item.text.trim() && !rt.currentAgentItemStreamed) {
-          rt.turnText = rt.turnText ? `${rt.turnText}\n\n${item.text}` : item.text;
-          this.onEvent({
-            threadId: rt.threadId,
-            event: {
-              type: 'message_update',
-              assistantMessageEvent: { type: 'text_delta', delta: item.text },
-            },
-          });
+        if (itemType === 'agentMessage') {
+          const assistantMessageEvent = rt.turnContent.completeMessage(
+            String(item.id ?? 'agent_message'),
+            typeof item.text === 'string' ? item.text : '',
+            item.phase
+          );
+          if (assistantMessageEvent) {
+            this.onEvent({
+              threadId: rt.threadId,
+              event: { type: 'message_update', assistantMessageEvent },
+            });
+          }
+          break;
         }
         const id = String(item.id || '');
         const tool = id ? rt.turnTools.get(id) : undefined;
@@ -1010,6 +1036,9 @@ export class CodexRpcManager {
                     ? JSON.stringify(item.result, null, 2)
                     : tool.output;
           }
+          if (isImageGen && item.savedPath && !out.includes(item.savedPath)) {
+            out = [out, `已生成图片：${item.savedPath}`].filter(Boolean).join('\n');
+          }
           if (out) contentBlocks.push({ type: 'text', text: out });
 
           tool.output = out;
@@ -1017,16 +1046,17 @@ export class CodexRpcManager {
             item.status === 'failed' ||
             item.status === 'declined' ||
             (typeof item.exitCode === 'number' && item.exitCode !== 0);
+          tool.isError = isError;
+          tool.durationMs = typeof item.durationMs === 'number'
+            ? item.durationMs
+            : Math.max(10, Date.now() - tool.startedAt);
           this.onEvent({
             threadId: rt.threadId,
             event: {
               type: 'tool_execution_end',
               toolCallId: id,
               isError,
-              durationMs:
-                typeof item.durationMs === 'number'
-                  ? item.durationMs
-                  : Math.max(10, Date.now() - tool.startedAt),
+              durationMs: tool.durationMs,
               result: { content: contentBlocks },
             },
           });
@@ -1081,13 +1111,10 @@ export class CodexRpcManager {
 
   private finalizeTurn(rt: CodexRuntime, isError: boolean, errorMessage?: string): void {
     rt.pendingQuestions.clear();
-    const contentBlocks: any[] = [];
-    if (rt.turnThinking.trim()) {
-      contentBlocks.push({ type: 'thinking', thinking: rt.turnThinking });
-    }
     for (const tool of rt.turnTools.values()) {
       if (!tool.finished) {
         tool.finished = true;
+        tool.isError = isError;
         this.onEvent({
           threadId: rt.threadId,
           event: {
@@ -1098,15 +1125,6 @@ export class CodexRpcManager {
           },
         });
       }
-      contentBlocks.push({
-        type: 'toolCall',
-        id: tool.id,
-        name: tool.name,
-        arguments: tool.args,
-      });
-    }
-    if (rt.turnText) {
-      contentBlocks.push({ type: 'text', text: rt.turnText });
     }
 
     const now = Date.now();
@@ -1122,7 +1140,7 @@ export class CodexRpcManager {
       provider: 'openai-codex',
       model: rt.currentModel?.id || 'codex',
       responseModel: modelLabel,
-      content: contentBlocks,
+      content: rt.turnContent.toContent(),
       usage: {
         input: inTok,
         output: outTok,
@@ -1143,7 +1161,8 @@ export class CodexRpcManager {
         toolCallId: tool.id,
         toolName: tool.name,
         content: [{ type: 'text', text: tool.output || '' }],
-        isError: false,
+        isError: Boolean(tool.isError),
+        sigmaDurationMs: tool.durationMs,
         timestamp: now,
       });
     }
@@ -1332,12 +1351,10 @@ export class CodexRpcManager {
         rt.userMessages += 1;
 
         const codexInput: any[] = [];
-        let promptText = skillInjection.promptText;
-        if (!rt.sentProgressHint && promptText) {
-          rt.sentProgressHint = true;
-          promptText = `<ui_progress_preference>Always respond in the user's language (unless rules specify otherwise). During multi-step tool tasks, do not stay silent until the end: write 1–2 concise sentences in the user's language before your first tool batch and whenever transitioning phases, and keep the task plan updated.</ui_progress_preference>\n\n${promptText}`;
-        }
-        if (promptText) codexInput.push({ type: 'text', text: promptText });
+        codexInput.push({
+          type: 'text',
+          text: `<ui_progress_preference>${LIVE_PROGRESS_INSTRUCTIONS}</ui_progress_preference>\n\n${skillInjection.promptText}`.trimEnd(),
+        });
         for (const img of images) {
           if (img?.data) {
             codexInput.push({
@@ -1349,9 +1366,7 @@ export class CodexRpcManager {
 
         rt.isStreaming = true;
         rt.state = 'streaming';
-        rt.turnText = '';
-        rt.turnThinking = '';
-        rt.currentAgentItemStreamed = false;
+        rt.turnContent = new ExternalTurnContent();
         rt.turnTools.clear();
         this.emitStatus(rt);
 
@@ -1456,29 +1471,7 @@ export class CodexRpcManager {
     this.runtimes.delete(threadId);
     this.rejectAllPending(rt, new Error('Codex App Server 已关闭'));
 
-    await new Promise<void>((resolve) => {
-      if (rt.proc.exitCode !== null) {
-        resolve();
-        return;
-      }
-      const killTimer = setTimeout(() => {
-        try {
-          rt.proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 2000);
-      rt.proc.once('exit', () => {
-        clearTimeout(killTimer);
-        resolve();
-      });
-      try {
-        rt.proc.stdin.end();
-      } catch {
-        // ignore
-      }
-    });
+    await terminateChildProcessTree(rt.proc, 500);
 
     this.onStatus({
       status: {

@@ -1,4 +1,4 @@
-import type { AppearanceSettings, AppearanceThemePalette } from './types/pi';
+import type { AppearanceSettings, AppearanceThemePalette, TelemetryDisplayMode } from './types/pi';
 
 export interface ThemePresetDef {
   id: string;
@@ -187,6 +187,8 @@ export const FONT_SIZE_OPTIONS = [12, 13, 14, 15, 16, 17, 18] as const;
 
 export interface NormalizedAppearance {
   conversationSteps: 'default' | 'verbose';
+  telemetryEnabled: boolean;
+  telemetryMode: TelemetryDisplayMode;
   theme: 'system' | 'light' | 'dark';
   contrast: 'default' | 'strong';
   font: NonNullable<AppearanceSettings['font']>;
@@ -274,6 +276,8 @@ export function normalizeAppearance(raw?: AppearanceSettings): NormalizedAppeara
 
   return {
     conversationSteps: raw?.conversationSteps === 'verbose' ? 'verbose' : 'default',
+    telemetryEnabled: raw?.telemetryEnabled !== false,
+    telemetryMode: raw?.telemetryMode === 'compact' ? 'compact' : 'bar',
     theme: raw?.theme === 'light' || raw?.theme === 'dark' ? raw.theme : 'system',
     contrast: raw?.contrast === 'strong' ? 'strong' : 'default',
     font: fontValid && raw?.font ? raw.font : 'system',

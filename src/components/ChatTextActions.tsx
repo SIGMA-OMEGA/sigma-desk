@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 
 interface SelectionDetails {
   text: string;
-  left: number;
+  topCenterX: number;
+  bottomCenterX: number;
   top: number;
   bottom: number;
 }
@@ -15,11 +16,33 @@ function readSelection(root: HTMLElement): SelectionDetails | null {
   if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
   const text = selection.toString().trim();
   if (!text) return null;
-  const rect = Array.from(range.getClientRects()).find((item) => item.height && item.width);
-  if (!rect) return null;
+  const nonEmpty = Array.from(range.getClientRects()).filter((item) => item.height > 0 && item.width > 0);
+  if (!nonEmpty.length) return null;
   const viewport = root.closest('.chat-timeline, .side-chat-scroll')?.getBoundingClientRect();
-  if (viewport && (rect.bottom < viewport.top || rect.top > viewport.bottom)) return null;
-  return { text, left: rect.left, top: rect.top, bottom: rect.bottom };
+  const visible = viewport
+    ? nonEmpty.filter((item) => item.bottom >= viewport.top && item.top <= viewport.bottom)
+    : nonEmpty;
+  if (!visible.length) return null;
+
+  const first = visible[0];
+  const last = visible[visible.length - 1];
+  const topTolerance = Math.max(first.height * 0.6, 8);
+  const bottomTolerance = Math.max(last.height * 0.6, 8);
+  const topLine = visible.filter((item) => Math.abs(item.top - first.top) <= topTolerance);
+  const bottomLine = visible.filter((item) => Math.abs(item.bottom - last.bottom) <= bottomTolerance);
+
+  const topLeft = Math.min(...topLine.map((item) => item.left));
+  const topRight = Math.max(...topLine.map((item) => item.right));
+  const bottomLeft = Math.min(...bottomLine.map((item) => item.left));
+  const bottomRight = Math.max(...bottomLine.map((item) => item.right));
+
+  return {
+    text,
+    topCenterX: (topLeft + topRight) / 2,
+    bottomCenterX: (bottomLeft + bottomRight) / 2,
+    top: Math.min(...topLine.map((item) => item.top)),
+    bottom: Math.max(...bottomLine.map((item) => item.bottom)),
+  };
 }
 
 interface ChatTextActionsProps {
@@ -87,8 +110,11 @@ export function ChatTextActions({ className, children, onCopy, onAdd, onAsk }: C
       place(menu.x, menu.y);
       popup.querySelector('button')?.focus({ preventScroll: true });
     } else if (selected) {
-      const above = selected.top - popup.offsetHeight - margin;
-      place(selected.left, above >= margin ? above : selected.bottom + margin);
+      const gap = 8;
+      const above = selected.top - popup.offsetHeight - gap;
+      const placeAbove = above >= margin;
+      const anchorCenterX = placeAbove ? selected.topCenterX : selected.bottomCenterX;
+      place(anchorCenterX - popup.offsetWidth / 2, placeAbove ? above : selected.bottom + gap);
     }
   }, [menu, selected]);
 

@@ -18,10 +18,9 @@ async function buildElectron() {
     external: ['electron'],
     sourcemap: true,
   });
-  fs.copyFileSync(
-    path.resolve('electron/pi-team-extension.mjs'),
-    path.join(outdir, 'pi-team-extension.mjs')
-  );
+  for (const name of ['pi-team-extension.mjs', 'pi-desk-core-extension.mjs', 'pi-history-compaction.mjs']) {
+    fs.copyFileSync(path.resolve('electron', name), path.join(outdir, name));
+  }
   fs.copyFileSync(
     path.resolve('electron/local-asr-worker.cjs'),
     path.join(outdir, 'local-asr-worker.cjs')

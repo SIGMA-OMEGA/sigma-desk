@@ -39,6 +39,8 @@ export interface CliEngineInfo {
   args: string[];
   builtIn: boolean;
   error?: string;
+  detectionFailed?: boolean;
+  diagnosticReason?: import('./diagnostics').DiagnosticReason;
 }
 
 export interface CatalogLocalDetection {
@@ -269,6 +271,7 @@ export type VoiceSttEngine = 'local-paraformer' | 'api';
 export type MediaModelKind = 'image' | 'video';
 
 export interface FetchProviderModelsRequest {
+  serverDiscovery?: boolean;
   baseUrl: string;
   apiKey?: string;
   api?: string;
@@ -384,7 +387,7 @@ export interface UserQuestion {
   id: string;
   header?: string;
   question: string;
-  options: Array<{ label: string; description?: string }>;
+  options: Array<{ label: string; description?: string; recommended?: boolean }>;
   allowCustom: boolean;
   secret: boolean;
 }
@@ -410,6 +413,8 @@ export interface AppearanceSettings {
 
 export interface AppSettings {
   piBinaryPath: string;
+  autoDiscoverLocalModels?: boolean;
+  localModelPorts?: number[];
   codexBinaryPath?: string;
   agyBinaryPath?: string;
   defaultEngine?: AgentEngine;
@@ -428,6 +433,7 @@ export interface AppSettings {
   sendMessageShortcut?: SendMessageShortcut;
   appendSystemPrompt: string;
   autoCompaction: boolean;
+  enhancedCompaction?: boolean;
   autoRetry: boolean;
   agentTeamEnabled: boolean;
   agentTeamAllowDynamicModels: boolean;

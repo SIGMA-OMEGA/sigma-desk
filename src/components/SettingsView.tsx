@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { readCliDetection } from '../cli-detection';
+import { DiagnosticsPanel } from './DiagnosticsPanel';
 import {
   Pencil,
   Check,
@@ -35,6 +37,7 @@ import { AppearanceSettingsPanel } from './AppearanceSettingsPanel';
 import { useVoiceModelInstall } from './useVoiceModelInstall';
 import { CliProviderIcon } from './CliProviderIcons';
 import type { CodexSettingsTab } from './SettingsSidebar';
+import { workspaceProfile } from '../workspace-profile';
 import { STANDALONE_CONVERSATIONS_PROJECT_ID } from '../types/pi';
 import type {
   AgentTeamRoleModels,
@@ -52,6 +55,7 @@ import type {
 } from '../types/pi';
 
 interface SettingsViewProps {
+  updateVersion?: string | null;
   activeTab: CodexSettingsTab;
   onSelectTab: (tab: CodexSettingsTab) => void;
   extensionsTab: ExtensionTab;
@@ -210,7 +214,8 @@ const SwitchRow: React.FC<SwitchRowProps> = ({ title, description, checked, onCh
       <div className="codex-setting-desc">{description}</div>
     </div>
     <div className="codex-setting-control">
-      <button className={`switch ${checked ? 'on' : ''}`} onClick={() => onChange(!checked)}>
+      <button type="button" role="switch" aria-label={title} aria-checked={checked}
+        className={`switch ${checked ? 'on' : ''}`} onClick={() => onChange(!checked)}>
         <span className="switch-thumb" />
       </button>
     </div>
@@ -218,6 +223,7 @@ const SwitchRow: React.FC<SwitchRowProps> = ({ title, description, checked, onCh
 );
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  updateVersion,
   activeTab,
   onSelectTab,
   extensionsTab,
@@ -475,8 +481,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const checkCliEngines = async () => {
     setChecking(true);
     try {
-      const res = await window.piDesktop?.checkCliEngines?.();
-      setCliEngines(Array.isArray(res?.engines) ? res.engines : []);
+      const res = await readCliDetection();
+      setCliEngines(res.engines);
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : '智能体检测失败，请重试。');
     } finally {
       setChecking(false);
     }
@@ -562,6 +570,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   return (
     <div className="codex-settings-canvas">
       <div className="codex-settings-container">
+        {activeTab === 'diagnostics' && <DiagnosticsPanel />}
         {activeTab === 'account' && (() => {
           const enabledCliEngines = cliEngines.filter((e) => e.enabled);
           const displayEngines = enabledCliEngines.length > 0 ? enabledCliEngines : cliEngines;
@@ -590,16 +599,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <InlineEditableRow
                   title="姓名"
-                  description="显示在设置侧边栏与工作区中的名称（头像徽标自动取首字）"
+                  description="显示在设置侧边栏、工作区和本地代码评论中，头像自动取姓名首字"
                   value={settings.userDisplayName}
                   placeholder="Workspace"
                   onCommit={(v) => {
-                    const nextName = v.trim() || 'Workspace';
-                    const autoInitial = Array.from(nextName)[0]?.toUpperCase() || 'Σ';
-                    void patchAndNotify({
-                      userDisplayName: nextName,
-                      userInitials: autoInitial,
-                    });
+                    void patchAndNotify(workspaceProfile(v));
                   }}
                 />
 
@@ -639,7 +643,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     AI CLI 运行时状态
                     {displayEngines.length > 0 && (
                       <span style={{ fontWeight: 400, fontSize: 12, color: '#8b92a1', marginLeft: 8 }}>
-                        （已就绪 {installedCount} / {displayEngines.length}）
+                        （已安装 {installedCount} / {displayEngines.length}）
                       </span>
                     )}
                   </span>
@@ -688,10 +692,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       : eng.authState === 'unauthenticated'
                         ? '#d97706'
                         : '#16a34a';
-                    const statusLabel = !eng.installed
+                    const statusLabel = eng.detectionFailed ? '检测失败' : !eng.installed
                       ? '未安装'
                       : eng.authState === 'unauthenticated'
-                        ? `待登录${eng.version ? ` · v${eng.version}` : ''}`
+                        ? `${eng.protocolKind === 'pi-rpc' ? '已安装 · 待配置模型' : '待登录'}${eng.version ? ` · v${eng.version}` : ''}`
                         : eng.version
                           ? `${eng.name} v${eng.version}`
                           : '已就绪';
@@ -710,7 +714,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <span className="sidebar-brand-pill">{protoShort}</span>
                           </div>
                           <div className="codex-setting-desc" style={{ wordBreak: 'break-all' }}>
-                            {eng.resolvedPath || eng.authDetail || eng.installCommand || '未检测到可执行文件'}
+                            {eng.protocolKind === 'pi-rpc' && eng.authState === 'unauthenticated'
+                              ? eng.authDetail
+                              : eng.resolvedPath || eng.authDetail || eng.installCommand || '未检测到可执行文件'}
                           </div>
                         </div>
                         <div className="codex-setting-control">
@@ -834,7 +840,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       style={{ padding: '4px 10px', fontSize: 12 }}
                       onClick={() => void window.piDesktop?.checkForUpdates()}
                     >
-                      检查更新
+                      {updateVersion ? `更新至 v${updateVersion}` : '检查更新'}
                     </button>
                   </div>
                 </div>
@@ -1359,6 +1365,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     v ? '已开启自动压缩上下文' : '已关闭自动压缩上下文'
                   );
                 }}
+              />
+
+              <SwitchRow
+                title="增强压缩"
+                description={settings.disableExtensions
+                  ? 'Pi 扩展已停用。重新启用后，该选项才会生效。'
+                  : '默认使用 Pi 原生压缩。开启后，当前模型会分段总结超长对话并保留部分用户原话，可能增加用量。适用于本地和云端模型。'}
+                checked={settings.enhancedCompaction === true}
+                onChange={(v) => patchAndNotify(
+                  { enhancedCompaction: v },
+                  settings.disableExtensions ? '已保存，启用 Pi 扩展后生效' :
+                    v ? '已开启增强压缩，下次压缩时生效' : '已恢复 Pi 原生压缩'
+                )}
               />
 
               <div className="codex-setting-row">

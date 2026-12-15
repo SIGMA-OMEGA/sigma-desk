@@ -1,9 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import type { AppStore } from './store';
+import { getSafeNeutralCwd, terminateChildProcessTree } from './process-utils';
 import type { PiEventPayload, PiStatusPayload } from './pi-rpc';
 import type { BrowserToolLaunch } from './browser-protocol';
 import type { CliProviderConfig, PermissionMode, PiRuntimeStatus } from './types';
+import { ExternalTurnContent, LIVE_PROGRESS_INSTRUCTIONS } from './external-turn-content';
 
 import {
   appendLocalSessionMessage,
@@ -42,6 +44,8 @@ interface AcpToolState {
   output: string;
   startedAt: number;
   finished: boolean;
+  isError?: boolean;
+  durationMs?: number;
 }
 
 interface AgyRuntime {
@@ -64,7 +68,6 @@ interface AgyRuntime {
   reqSeq: number;
   sessionId: string | null;
   injectedSkillsSignature: string;
-  sentChineseLocaleHint: boolean;
   supportsImages: boolean;
   availableModels: AcpModelItem[];
   currentModel: AcpModelItem | null;
@@ -75,8 +78,7 @@ interface AgyRuntime {
   commands: Array<{ name: string; description?: string; source: 'extension' | 'prompt' | 'skill' }>;
   isStreaming: boolean;
   // Current turn buffers
-  turnText: string;
-  turnThinking: string;
+  turnContent: ExternalTurnContent;
   turnTools: Map<string, AcpToolState>;
   // Cumulative session stats
   userMessages: number;
@@ -528,7 +530,7 @@ export class AgyAcpManager {
     }
 
     const proc = spawn(spec.command, [...spec.prefixArgs, ...acpArgs], {
-      cwd: project.path,
+      cwd: getSafeNeutralCwd(),
       shell: spec.shell,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -564,7 +566,6 @@ export class AgyAcpManager {
       reqSeq: 0,
       sessionId: null,
       injectedSkillsSignature: '',
-      sentChineseLocaleHint: false,
       supportsImages: true,
       availableModels: [],
       currentModel: null,
@@ -574,8 +575,7 @@ export class AgyAcpManager {
       thinkingConfigId: null,
       commands: [],
       isStreaming: false,
-      turnText: '',
-      turnThinking: '',
+      turnContent: new ExternalTurnContent(),
       turnTools: new Map(),
       userMessages: cachedMsgs.filter((m) => m?.role === 'user').length,
       assistantMessages: cachedMsgs.filter((m) => m?.role === 'assistant').length,
@@ -926,12 +926,11 @@ export class AgyAcpManager {
       case 'agent_message_chunk': {
         const delta = extractTextFromAcpContent(update.content);
         if (delta) {
-          rt.turnText += delta;
           this.onEvent({
             threadId: rt.threadId,
             event: {
               type: 'message_update',
-              assistantMessageEvent: { type: 'text_delta', delta },
+              assistantMessageEvent: rt.turnContent.appendText(delta),
             },
           });
         }
@@ -941,7 +940,7 @@ export class AgyAcpManager {
       case 'agent_thought_chunk': {
         const delta = extractTextFromAcpContent(update.content);
         if (delta) {
-          rt.turnThinking += delta;
+          rt.turnContent.appendThinking(delta);
           this.onEvent({
             threadId: rt.threadId,
             event: {
@@ -993,6 +992,7 @@ export class AgyAcpManager {
 
       case 'tool_call': {
         const callId = String(update.toolCallId || `acp_tool_${Date.now()}`);
+        const existing = rt.turnTools.get(callId);
         const name = String(update.title || update.name || update.kind || 'tool');
         const args =
           update.rawInput && typeof update.rawInput === 'object'
@@ -1000,7 +1000,7 @@ export class AgyAcpManager {
             : update.rawInput
               ? { input: String(update.rawInput) }
               : {};
-        const toolState: AcpToolState = {
+        const toolState: AcpToolState = existing ?? {
           id: callId,
           name,
           args,
@@ -1008,15 +1008,21 @@ export class AgyAcpManager {
           startedAt: Date.now(),
           finished: false,
         };
-        rt.turnTools.set(callId, toolState);
-        rt.toolCalls += 1;
+        if (existing) {
+          toolState.name = name;
+          toolState.args = { ...toolState.args, ...args };
+        } else {
+          rt.turnTools.set(callId, toolState);
+          rt.turnContent.addTool(toolState);
+          rt.toolCalls += 1;
+        }
         this.onEvent({
           threadId: rt.threadId,
           event: {
             type: 'tool_execution_start',
             toolCallId: callId,
             toolName: name,
-            args,
+            args: toolState.args,
           },
         });
         if (update.status === 'completed' || update.status === 'failed') {
@@ -1040,6 +1046,8 @@ export class AgyAcpManager {
             finished: false,
           };
           rt.turnTools.set(callId, toolState);
+          rt.turnContent.addTool(toolState);
+          rt.toolCalls += 1;
           this.onEvent({
             threadId: rt.threadId,
             event: {
@@ -1143,6 +1151,8 @@ export class AgyAcpManager {
   private finishAcpTool(rt: AgyRuntime, toolState: AcpToolState, update: any): void {
     if (toolState.finished) return;
     toolState.finished = true;
+    toolState.isError = update.status === 'failed' || update.status === 'cancelled';
+    toolState.durationMs = Math.max(10, Date.now() - toolState.startedAt);
     const finalOut =
       extractTextFromAcpContent(update.content) ||
       (typeof update.rawOutput === 'string'
@@ -1157,8 +1167,8 @@ export class AgyAcpManager {
       event: {
         type: 'tool_execution_end',
         toolCallId: toolState.id,
-        isError: update.status === 'failed' || update.status === 'cancelled',
-        durationMs: Math.max(10, Date.now() - toolState.startedAt),
+        isError: toolState.isError,
+        durationMs: toolState.durationMs,
         result: { content: finalOut ? [{ type: 'text', text: finalOut }] : [] },
       },
     });
@@ -1351,14 +1361,10 @@ export class AgyAcpManager {
         appendLocalSessionMessage(rt.sessionFile, rt.cwd, userMessage);
         rt.userMessages += 1;
 
-        let finalPromptText = skillInjection.promptText;
-        if (!rt.sentChineseLocaleHint && finalPromptText) {
-          rt.sentChineseLocaleHint = true;
-          finalPromptText = `<ui_progress_preference>Always communicate in the user's language (including replies, plan steps, questions, and option labels; keep code identifiers and paths verbatim). During multi-step tool tasks, do not stay silent until the end: write 1–2 concise sentences in the user's language before your first tool batch and whenever transitioning phases.</ui_progress_preference>\n\n${finalPromptText}`;
-        }
-
-        const acpPrompt: any[] = [];
-        if (finalPromptText) acpPrompt.push({ type: 'text', text: finalPromptText });
+        const acpPrompt: any[] = [{
+          type: 'text',
+          text: `<ui_progress_preference>${LIVE_PROGRESS_INSTRUCTIONS}</ui_progress_preference>\n\n${skillInjection.promptText}`.trimEnd(),
+        }];
         if (rt.supportsImages) {
           for (const img of images) {
             if (img?.data) {
@@ -1373,8 +1379,7 @@ export class AgyAcpManager {
 
         rt.isStreaming = true;
         rt.state = 'streaming';
-        rt.turnText = '';
-        rt.turnThinking = '';
+        rt.turnContent = new ExternalTurnContent();
         rt.turnTools.clear();
         this.emitStatus(rt);
 
@@ -1454,12 +1459,9 @@ export class AgyAcpManager {
     errorMessage?: string,
     usage?: { input: number; output: number; cacheRead: number; cacheWrite: number }
   ): void {
-    const contentBlocks: any[] = [];
-    if (rt.turnThinking.trim()) {
-      contentBlocks.push({ type: 'thinking', thinking: rt.turnThinking });
-    }
     for (const tool of rt.turnTools.values()) {
       if (!tool.finished) {
+        tool.isError = isError;
         this.onEvent({
           threadId: rt.threadId,
           event: {
@@ -1470,15 +1472,6 @@ export class AgyAcpManager {
           },
         });
       }
-      contentBlocks.push({
-        type: 'toolCall',
-        id: tool.id,
-        name: tool.name,
-        arguments: tool.args,
-      });
-    }
-    if (rt.turnText) {
-      contentBlocks.push({ type: 'text', text: rt.turnText });
     }
 
     const now = Date.now();
@@ -1493,7 +1486,7 @@ export class AgyAcpManager {
       provider: 'antigravity',
       model: rt.currentModel?.id || 'antigravity',
       responseModel: modelLabel,
-      content: contentBlocks,
+      content: rt.turnContent.toContent(),
       usage: {
         input: inTok,
         output: outTok,
@@ -1514,7 +1507,8 @@ export class AgyAcpManager {
         toolCallId: tool.id,
         toolName: tool.name,
         content: [{ type: 'text', text: tool.output || '' }],
-        isError: false,
+        isError: Boolean(tool.isError),
+        sigmaDurationMs: tool.durationMs,
         timestamp: now,
       });
     }
@@ -1567,29 +1561,7 @@ export class AgyAcpManager {
     this.runtimes.delete(threadId);
     this.rejectAllPending(rt, new Error('Antigravity ACP 运行时已关闭'));
 
-    await new Promise<void>((resolve) => {
-      if (rt.proc.exitCode !== null) {
-        resolve();
-        return;
-      }
-      const killTimer = setTimeout(() => {
-        try {
-          rt.proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 2000);
-      rt.proc.once('exit', () => {
-        clearTimeout(killTimer);
-        resolve();
-      });
-      try {
-        rt.proc.stdin.end();
-      } catch {
-        // ignore
-      }
-    });
+    await terminateChildProcessTree(rt.proc, 500);
 
     this.onStatus({
       status: {

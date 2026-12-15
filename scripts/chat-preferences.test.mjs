@@ -13,6 +13,18 @@ const { preferredChatEngine, matchingChatModel, draftThinkingLevels, applyChatPr
   await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`);
 
 const defaultModel = { id: 'shared-id', provider: 'default', reasoning: true };
+test('Pi local and cloud models use the same advertised levels and keep explicit choices', async () => {
+  for (const provider of ['sigma-local-llama', 'cloud']) {
+    const model = { provider, id: 'qwen3-1.7b', reasoning: true };
+    const levels = ['off', 'low', 'high'];
+    assert.deepEqual(draftThinkingLevels(model, model, levels), levels);
+    for (const thinkingLevel of ['low', 'off']) {
+      const state = { model, thinkingLevel };
+      await applyChatPreference({ model }, [model], state, levels, () => assert.fail('unexpected override'));
+    }
+  }
+});
+
 const preferredModel = { id: 'shared-id', provider: 'custom', reasoning: true };
 const preference = { model: { id: preferredModel.id, provider: preferredModel.provider }, thinkingLevel: 'high' };
 

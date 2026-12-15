@@ -62,6 +62,8 @@ export const DEFAULT_CLI_PROVIDERS: CliProviderConfig[] = [
 
 const DEFAULT_SETTINGS: AppSettings = {
   piBinaryPath: '',
+  autoDiscoverLocalModels: true,
+  localModelPorts: [],
   codexBinaryPath: '',
   agyBinaryPath: '',
   defaultEngine: 'pi',
@@ -75,6 +77,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   },
   appendSystemPrompt: '',
   autoCompaction: true,
+  enhancedCompaction: false,
   autoRetry: true,
   agentTeamEnabled: false,
   agentTeamAllowDynamicModels: true,

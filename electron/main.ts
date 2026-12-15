@@ -7,6 +7,7 @@ import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:c
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   Menu,
@@ -18,9 +19,11 @@ import {
   shell,
   Tray,
   webContents,
+  type IpcMainInvokeEvent,
 } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import { AppUpdates } from './app-updates';
+import { DiagnosticsLog, diagnosticReason } from './diagnostics';
 import { installVoiceRuntime, voiceRuntimeRelease, type VoiceModelProgress } from './voice-runtime-installer';
 import { localImagePath, stageImageFile, type ImageFileSource } from './image-files';
 import {
@@ -33,6 +36,7 @@ import {
 } from './media-gen';
 import { mediaProviderFamily, MINIMAX_MEDIA_MODELS } from './media-provider';
 import { AppStore } from './store';
+import { checkDirectoriesExist } from './process-utils';
 import { readPiSessionTranscript, readSessionTranscript } from './session-transcript';
 import { SkillsManager, expandMentionedRules } from './skills-manager';
 import { ensureBuiltinMetaSkills } from './builtin-skills';
@@ -43,7 +47,11 @@ import { PluginsManager } from './plugins-manager';
 import { BrowserCompanion } from './browser-companion';
 import { BrowserControl } from './browser-control';
 import { safeBrowserUrl } from './browser-protocol';
-import { PiRpcManager, resolvePiLaunchSpec, resolvePiPackageIndexPath } from './pi-rpc';
+import { PiRpcManager } from './pi-rpc';
+import { modelImportFields } from './model-import';
+import { serverBaseUrl } from './model-discovery';
+import { discoverLanModels } from './local-models';
+import { PI_CLI_NOT_FOUND, resolvePiLaunchSpec, resolvePiPackageIndexPath } from './pi-launch';
 import { AgyAcpManager } from './agy-acp';
 import { CodexRpcManager } from './codex-rpc';
 import {
@@ -58,6 +66,7 @@ import {
 import {
   cancelCliLoginSession,
   checkAllCliEngines,
+  CLI_PROVIDER_CATALOG,
   findProviderConfig,
   launchCliEngineInstall,
   launchCliEngineLogin,
@@ -99,6 +108,7 @@ let tray: Tray | null = null;
 let isQuitting = false;
 let appUpdates: AppUpdates | undefined;
 let store: AppStore;
+let diagnostics: DiagnosticsLog;
 let skillsManager: SkillsManager;
 let memoryManager: MemoryManager;
 let pluginsManager: PluginsManager;
@@ -374,6 +384,7 @@ function launchSilentPiAuth(
   }
 
   const spec = resolvePiLaunchSpec(store.getSettings().piBinaryPath);
+  if (spec.missing) return Promise.resolve({ started: false, error: PI_CLI_NOT_FOUND });
   const proc = spawn(spec.command, [...spec.prefixArgs, ...args], {
     shell: spec.shell,
     windowsHide: true,
@@ -619,6 +630,15 @@ function createWindow(): void {
     scheduleSave();
   });
 
+  // Immediately release idle Pi runtimes when the user leaves/hides Sigma Desk so Windows
+  // never reports "文件夹正在使用" when deleting or renaming project folders in Explorer.
+  const releaseIdleHandles = () => {
+    void rpcManager?.releaseIdleRuntimes().catch(() => {});
+  };
+  mainWindow.on('blur', releaseIdleHandles);
+  mainWindow.on('hide', releaseIdleHandles);
+  mainWindow.on('minimize', releaseIdleHandles);
+
   // Never let clicked links (file://, https://, generated PNGs, etc.) navigate the main Electron window away from the app!
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
     const devOrigin = process.env.VITE_DEV_SERVER_URL
@@ -687,6 +707,38 @@ function registerIpcHandlers(): void {
   ipcMain.handle('window:close', () => mainWindow?.close());
   ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
   ipcMain.handle('app:get-version', () => app.getVersion());
+  const diagnosticsWindow = (event: IpcMainInvokeEvent) => mainWindow &&
+    event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame ? mainWindow : null;
+  ipcMain.handle('diagnostics:report', (event) => diagnosticsWindow(event) ? diagnostics.report() : null);
+  ipcMain.handle('diagnostics:export', async (event) => {
+    const window = diagnosticsWindow(event);
+    if (!window) return false;
+    const report = diagnostics.report();
+    const result = await dialog.showSaveDialog(window, {
+      title: '导出诊断日志',
+      defaultPath: `Sigma-Desk-diagnostics-${new Date().toISOString().slice(0, 10)}.txt`,
+      filters: [{ name: '文本文件', extensions: ['txt'] }],
+    });
+    if (result.canceled || !result.filePath) return false;
+    await fs.promises.writeFile(result.filePath, report.text, 'utf8');
+    return true;
+  });
+  ipcMain.handle('diagnostics:feedback', async (event) => {
+    const window = diagnosticsWindow(event);
+    if (!window) return false;
+    const report = diagnostics.report();
+    const { response } = await dialog.showMessageBox(window, {
+      type: 'question',
+      message: '在 GitHub 反馈诊断日志？',
+      detail: '报告会复制到剪贴板。GitHub 问题是公开的，请在那里查看、粘贴并确认提交。',
+      buttons: ['取消', '复制报告并打开 GitHub'], defaultId: 0, cancelId: 0, noLink: true,
+    });
+    if (response !== 1) return false;
+    clipboard.writeText(report.text);
+    await shell.openExternal('https://github.com/SIGMA-OMEGA/sigma-desk/issues/new?title=Sigma%20Desk%20diagnostics');
+    return true;
+  });
+  ipcMain.handle('app:update-version', () => appUpdates?.availableVersion ?? null);
   ipcMain.handle('app:check-for-updates', async (event) => {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return;
     if (appUpdates) {
@@ -864,6 +916,11 @@ function registerIpcHandlers(): void {
     return updated;
   });
 
+  ipcMain.handle('project:check-existence', () => {
+    const projects = store.getSnapshot().projects;
+    return checkDirectoriesExist(projects.map((p) => ({ id: p.id, path: p.path })));
+  });
+
   ipcMain.handle('project:remove', async (_, { id }) => {
     const threads = store.getSnapshot().threads.filter((t) => t.projectId === id);
     for (const t of threads) {
@@ -875,10 +932,9 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('shell:open-path', async (_, targetPath: string) => {
-    if (targetPath && fs.existsSync(targetPath)) {
-      await shell.openPath(targetPath);
-    }
-    return true;
+    if (!targetPath || !fs.existsSync(targetPath)) return false;
+    const err = await shell.openPath(targetPath);
+    return !err;
   });
 
   ipcMain.handle('shell:show-in-folder', (_, targetPath: string) => {
@@ -887,6 +943,133 @@ function registerIpcHandlers(): void {
       return true;
     }
     return false;
+  });
+
+  ipcMain.handle('shell:open-with-dialog', async (_, targetPath: string) => {
+    if (!targetPath || !fs.existsSync(targetPath)) return false;
+    if (process.platform === 'win32') {
+      try {
+        const child = spawn('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', path.resolve(targetPath)], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        child.unref();
+        return true;
+      } catch {
+        const err = await shell.openPath(targetPath);
+        return !err;
+      }
+    }
+    const err = await shell.openPath(targetPath);
+    return !err;
+  });
+
+  ipcMain.handle('shell:save-file-as', async (_, targetPath: string) => {
+    try {
+      const resolved = String(targetPath || '').trim();
+      if (!resolved || !fs.existsSync(resolved)) {
+        return { ok: false, error: '源文件不存在' };
+      }
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile()) {
+        return { ok: false, error: '当前路径不是文件' };
+      }
+      const baseName = path.basename(resolved);
+      const ext = path.extname(resolved).replace(/^\./, '');
+      const filters = ext
+        ? [
+            { name: `${ext.toUpperCase()} 文件`, extensions: [ext] },
+            { name: '所有文件', extensions: ['*'] },
+          ]
+        : [{ name: '所有文件', extensions: ['*'] }];
+      const saveOpts = {
+        title: '另存为',
+        defaultPath: path.join(app.getPath('downloads'), baseName),
+        filters,
+      };
+      const res = mainWindow
+        ? await dialog.showSaveDialog(mainWindow, saveOpts)
+        : await dialog.showSaveDialog(saveOpts);
+      if (res.canceled || !res.filePath) {
+        return { ok: false, cancelled: true };
+      }
+      await fs.promises.copyFile(resolved, res.filePath);
+      return { ok: true, savedPath: res.filePath };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || '另存为失败' };
+    }
+  });
+
+  ipcMain.handle('shell:copy-file-content', async (_, targetPath: string) => {
+    try {
+      const resolved = String(targetPath || '').trim();
+      if (!resolved || !fs.existsSync(resolved)) {
+        return { ok: false, error: '文件不存在' };
+      }
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile()) {
+        clipboard.writeText(resolved);
+        return { ok: true, kind: 'path' as const };
+      }
+      const ext = path.extname(resolved).toLowerCase();
+      if (['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'].includes(ext)) {
+        const img = nativeImage.createFromPath(resolved);
+        if (!img.isEmpty()) {
+          clipboard.writeImage(img);
+          return { ok: true, kind: 'image' as const };
+        }
+      }
+      const maxTextBytes = 2 * 1024 * 1024;
+      if (stat.size <= maxTextBytes) {
+        const buf = await fs.promises.readFile(resolved);
+        const probeLen = Math.min(buf.length, 4096);
+        let isBinary = false;
+        for (let i = 0; i < probeLen; i += 1) {
+          if (buf[i] === 0) {
+            isBinary = true;
+            break;
+          }
+        }
+        if (!isBinary) {
+          clipboard.writeText(buf.toString('utf8'));
+          return { ok: true, kind: 'text' as const };
+        }
+      }
+      // Binary file (Excel, PowerPoint, PDF, ZIP, etc.): on Windows copy as file object for Ctrl+V
+      if (process.platform === 'win32') {
+        const escaped = path.resolve(resolved).replace(/'/g, "''");
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-Command', `Set-Clipboard -LiteralPath '${escaped}'`],
+            { windowsHide: true, stdio: 'ignore' }
+          );
+          child.once('error', reject);
+          child.once('close', (code) => (code === 0 ? resolve() : reject(new Error(`exit ${code}`))));
+        });
+        return { ok: true, kind: 'file' as const };
+      }
+      clipboard.writeText(resolved);
+      return { ok: true, kind: 'path' as const };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || '复制文件内容失败' };
+    }
+  });
+
+  ipcMain.handle('shell:check-files-exist', (_, paths: string[]) => {
+    const out: Record<string, boolean> = {};
+    if (!Array.isArray(paths)) return out;
+    for (const raw of paths.slice(0, 60)) {
+      const p = String(raw || '').trim();
+      if (!p) continue;
+      try {
+        out[p] = fs.existsSync(p) && fs.statSync(p).isFile();
+      } catch {
+        out[p] = false;
+      }
+    }
+    return out;
   });
 
   ipcMain.handle('media:show-image-in-folder', (_, source: ImageFileSource) => {
@@ -1342,7 +1525,29 @@ function registerIpcHandlers(): void {
   const emitCliLoginEvent = (payload: CliLoginEventPayload) => {
     mainWindow?.webContents.send('cli-engines:login-event', payload);
   };
-  ipcMain.handle('cli-engines:check-all', () => checkAllCliEngines(store));
+  ipcMain.handle('cli-engines:check-all', async () => {
+    const start = Date.now();
+    diagnostics.record({ action: 'cli-check', result: 'started' });
+    try {
+      const result = await checkAllCliEngines(store);
+      diagnostics.record(
+        { action: 'cli-check', result: result.engines.some((item) => item.detectionFailed) ? 'failed' : 'ok', elapsedMs: Date.now() - start },
+        ...result.engines.filter((item) => item.enabled).map((item) => ({
+          action: 'cli-check' as const,
+          result: item.detectionFailed || (!item.installed && item.diagnosticReason !== 'missing_command') ? 'failed' as const
+            : item.installed ? 'ok' as const : 'missing' as const,
+          reason: item.diagnosticReason,
+          preset: item.presetId,
+          customPath: Boolean(item.binaryPath),
+          cliVersion: item.version,
+        })),
+      );
+      return result;
+    } catch (error) {
+      diagnostics.record({ action: 'cli-check', result: 'failed', reason: diagnosticReason(error), elapsedMs: Date.now() - start });
+      throw error;
+    }
+  });
   ipcMain.handle('cli-engines:scan-catalog', () => scanLocalCliCatalog(store));
   ipcMain.handle('cli-engines:login', (_, { engine }: { engine: AgentEngine }) =>
     launchCliEngineLogin(engine, store, emitCliLoginEvent)
@@ -1368,32 +1573,57 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle('cli-engines:test', async (_, { engine }: { engine: AgentEngine }) => {
     const provider = findProviderConfig(store, engine);
-    if (provider.protocol === 'acp') return agyManager.testConnection(provider);
-    if (provider.protocol === 'codex-app-server') return codexManager.testConnection(provider);
-    const info = rpcManager.checkInstallation();
-    return {
-      ok: info.found,
-      agentName: provider.displayName || 'Pi CLI',
-      version: info.version ?? undefined,
-      error: info.error,
-    };
+    const start = Date.now();
+    const preset = provider.presetId;
+    try {
+      const result = await (() => {
+        if (provider.protocol === 'acp') return agyManager.testConnection(provider);
+        if (provider.protocol === 'codex-app-server') return codexManager.testConnection(provider);
+        const info = rpcManager.checkInstallation();
+        return { ok: info.found, agentName: provider.displayName || 'Pi CLI', version: info.version ?? undefined, error: info.error };
+      })();
+      diagnostics.record({ action: 'cli-test', result: result.ok ? 'ok' : 'failed', preset,
+        elapsedMs: Date.now() - start, cliVersion: result.version,
+        reason: result.ok ? undefined : diagnosticReason(result.error) });
+      return result;
+    } catch (error) {
+      diagnostics.record({ action: 'cli-test', result: 'failed', preset, elapsedMs: Date.now() - start, reason: diagnosticReason(error) });
+      throw error;
+    }
   });
 
   // Multi-Engine Runtime & RPC (routes transparently by thread's provider protocol)
   ipcMain.handle('pi:check-install', () => rpcManager.checkInstallation());
   ipcMain.handle('pi:list-available-models', () => rpcManager.listAvailableModels());
+  ipcMain.handle('pi:discover-local-models', async (event, manual) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('只能由主窗口发起本机模型检测');
+    }
+    const result = await rpcManager.scanLocalModels(manual === true);
+    if (manual === true && result.added) await rpcManager.releaseIdleRuntimes();
+    return result;
+  });
+  ipcMain.handle('pi:discover-lan-models', async (event) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('只能由主窗口发起局域网模型扫描');
+    }
+    const extra = store.getSettings().localModelPorts ?? [];
+    return discoverLanModels(extra);
+  });
   ipcMain.handle('pi:connect', async (_, { threadId, forceRestart }) => {
     const proto = getThreadProtocol(threadId);
-    if (proto === 'acp') {
-      await agyManager.ensureRuntime(threadId, Boolean(forceRestart));
-      return agyManager.getStatus(threadId);
+    const manager = proto === 'acp' ? agyManager : proto === 'codex-app-server' ? codexManager : rpcManager;
+    const engine = store.getThread(threadId)?.engine;
+    const start = Date.now();
+    try {
+      await manager.ensureRuntime(threadId, Boolean(forceRestart));
+      return manager.getStatus(threadId);
+    } catch (error) {
+      diagnostics.record({ action: 'cli-connect', result: 'failed',
+        preset: engine ? findProviderConfig(store, engine).presetId : undefined,
+        elapsedMs: Date.now() - start, reason: diagnosticReason(error) });
+      throw error;
     }
-    if (proto === 'codex-app-server') {
-      await codexManager.ensureRuntime(threadId, Boolean(forceRestart));
-      return codexManager.getStatus(threadId);
-    }
-    await rpcManager.ensureRuntime(threadId, Boolean(forceRestart));
-    return rpcManager.getStatus(threadId);
   });
   ipcMain.handle('pi:stop', async (_, { threadId }) => {
     await stopAnyThreadRuntime(threadId);
@@ -2022,7 +2252,14 @@ function registerIpcHandlers(): void {
         localArchive = picked.filePaths[0];
       }
       report({ phase: 'download', percent: 0 });
-      await installVoiceRuntime(app.getPath('userData'), report, (url, options) => net.fetch(url, options), localArchive);
+      const start = Date.now();
+      try {
+        await installVoiceRuntime(app.getPath('userData'), report, (url, options) => net.fetch(url, options), localArchive);
+        diagnostics.record({ action: 'voice-install', result: 'ok', elapsedMs: Date.now() - start });
+      } catch (error) {
+        diagnostics.record({ action: 'voice-install', result: 'failed', reason: diagnosticReason(error), elapsedMs: Date.now() - start });
+        throw error;
+      }
       report({ phase: 'complete' });
       return { ok: true };
     })().catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }))
@@ -2050,7 +2287,9 @@ function registerIpcHandlers(): void {
 
   // Workspace FS & Git
   ipcMain.handle('workspace:tree', (_, { rootPath }) => listWorkspaceTree(rootPath));
-  ipcMain.handle('workspace:read-file', (_, { filePath }) => readWorkspaceFilePreview(filePath));
+  ipcMain.handle('workspace:read-file', (_, { filePath, projectPath }) =>
+    readWorkspaceFilePreview(filePath, undefined, projectPath)
+  );
   ipcMain.handle('workspace:git-status', (_, { projectId }) => getGitStatus(requireGitProject(projectId).path));
   ipcMain.handle('workspace:git-diff', (_, { projectId, filePath }) => getGitFileDiff(requireGitProject(projectId).path, filePath));
   ipcMain.handle('workspace:turn-changes', (_, { threadId }) =>
@@ -2109,7 +2348,9 @@ function registerIpcHandlers(): void {
     'project-trust.json',
   ]);
 
-  ipcMain.handle('pi-config:read-all', () => {
+  ipcMain.handle('pi-config:read-all', async () => {
+    // Do not hand the settings editor an outdated copy while the initial scan is saving.
+    await rpcManager.scanLocalModels();
     const dir = getPiAgentDir();
     const files: Record<string, { exists: boolean; content: string; path: string }> = {};
     for (const name of ALLOWED_PI_CONFIG_FILES) {
@@ -2172,7 +2413,7 @@ function registerIpcHandlers(): void {
     'pi-config:fetch-provider-models',
     async (
       _,
-      { baseUrl, apiKey, api, reuseProviderId, reuseBaseUrlProviderId, mediaKind }: FetchProviderModelsRequest
+      { baseUrl, apiKey, api, reuseProviderId, reuseBaseUrlProviderId, mediaKind, serverDiscovery }: FetchProviderModelsRequest
     ) => {
       const rawBase = resolveMediaBaseUrl({ baseUrl, reuseBaseUrlProviderId });
       if (!rawBase && reuseBaseUrlProviderId) {
@@ -2204,7 +2445,13 @@ function registerIpcHandlers(): void {
       type Attempt = { url: string; headers: Record<string, string> };
       const attempts: Attempt[] = [];
 
-      if (isGemini) {
+      if (serverDiscovery) {
+        // Only query the exact OpenAI catalogue chosen by the user.
+        let endpoint: string;
+        try { endpoint = serverBaseUrl(rawBase) + '/models'; }
+        catch { return { ok: false, models: [], error: '请检查服务器地址。' }; }
+        attempts.push({ url: endpoint, headers: resolvedKey ? { Authorization: 'Bearer ' + resolvedKey } : {} });
+      } else if (isGemini) {
         const keyQuery = resolvedKey && !reuseProviderId ? `?key=${encodeURIComponent(resolvedKey)}` : '';
         const baseHeaders: Record<string, string> = resolvedKey
           ? { 'x-goog-api-key': resolvedKey }
@@ -2268,8 +2515,6 @@ function registerIpcHandlers(): void {
         for (const item of rawList) {
           let id = '';
           let name: string | undefined;
-          let contextWindow: number | undefined;
-          let maxTokens: number | undefined;
 
           if (typeof item === 'string') {
             id = item.trim();
@@ -2280,25 +2525,6 @@ function registerIpcHandlers(): void {
             if (rawName && rawName !== id && rawName !== `models/${id}`) {
               name = rawName;
             }
-            const ctxVal = Number(
-              item.context_length ??
-                item.context_window ??
-                item.contextWindow ??
-                item.max_model_len ??
-                item.inputTokenLimit ??
-                item.top_provider?.context_length
-            );
-            if (Number.isFinite(ctxVal) && ctxVal > 0) contextWindow = ctxVal;
-
-            const maxVal = Number(
-              item.max_output_tokens ??
-                item.max_completion_tokens ??
-                item.max_tokens ??
-                item.maxTokens ??
-                item.outputTokenLimit ??
-                item.top_provider?.max_completion_tokens
-            );
-            if (Number.isFinite(maxVal) && maxVal > 0) maxTokens = maxVal;
           }
 
           if (!id || seen.has(id)) continue;
@@ -2307,9 +2533,7 @@ function registerIpcHandlers(): void {
           out.push({
             id,
             ...(name ? { name } : {}),
-            ...(contextWindow ? { contextWindow } : {}),
-            ...(maxTokens ? { maxTokens } : {}),
-            reasoning: true,
+            ...modelImportFields(typeof item === 'string' ? {} : item),
             input: ['text', 'image'],
           });
         }
@@ -2321,6 +2545,7 @@ function registerIpcHandlers(): void {
         try {
           const resp = await fetch(attempt.url, {
             method: 'GET',
+            redirect: serverDiscovery ? 'error' : 'follow',
             headers: {
               Accept: 'application/json',
               ...attempt.headers,
@@ -2329,7 +2554,7 @@ function registerIpcHandlers(): void {
           });
           const text = await resp.text();
           if (!resp.ok) {
-            lastErr = `HTTP ${resp.status}${text && !reuseProviderId ? `: ${text.slice(0, 160)}` : ''}`;
+            lastErr = `HTTP ${resp.status}${text && !reuseProviderId && !serverDiscovery ? `: ${text.slice(0, 160)}` : ''}`;
             continue;
           }
           let json: any;
@@ -2355,6 +2580,11 @@ function registerIpcHandlers(): void {
         }
       }
 
+      if (serverDiscovery) {
+        lastErr = /^HTTP (401|403)/.test(lastErr)
+          ? '服务器拒绝访问，请检查 API Key 和模型权限。'
+          : '未获取到模型，请检查网络、服务地址及模型列表接口。';
+      }
       return { ok: false, models: [], error: lastErr };
     }
   );
@@ -2864,6 +3094,9 @@ app.whenReady().then(async () => {
   });
 
   store = new AppStore();
+  diagnostics = new DiagnosticsLog(path.join(store.getBaseDir(), 'diagnostics.json'), {
+    version: app.getVersion(), os: `${process.platform} ${os.release()}`, arch: process.arch, packaged: app.isPackaged,
+  }, new Set(Object.keys(CLI_PROVIDER_CATALOG)));
   workspaceChangesTracker = new WorkspaceChangesTracker(store.getBaseDir(), (threadId) => {
     const thread = store.getThread(threadId);
     if (!thread?.sessionFile) return null;
@@ -2980,6 +3213,9 @@ app.whenReady().then(async () => {
 
   if (app.isPackaged && process.platform === 'win32' && process.arch === 'x64') {
     appUpdates = new AppUpdates(autoUpdater, {
+      onVersion: version => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app:update-version', version);
+      },
       async show({ message, detail, buttons, type = 'info' }) {
         showMainWindow();
         if (!mainWindow || mainWindow.isDestroyed()) return false;
@@ -2990,6 +3226,7 @@ app.whenReady().then(async () => {
         return Boolean(buttons && result.response === 1);
       },
       showProgress: (fraction) => mainWindow?.setProgressBar(fraction),
+      record: (event) => diagnostics.record(event),
       hasActiveWork: () => hasActiveMediaGeneration() || store.getSnapshot().threads.some(({ id }) => {
         const proto = getThreadProtocol(id);
         const manager = proto === 'acp' ? agyManager : proto === 'codex-app-server' ? codexManager : rpcManager;

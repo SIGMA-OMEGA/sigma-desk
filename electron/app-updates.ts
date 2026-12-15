@@ -1,8 +1,10 @@
 import type { AppUpdater } from 'electron-updater';
+import { diagnosticReason, type DiagnosticEvent } from './diagnostics';
 
 type UpdateClient = Pick<AppUpdater, 'checkForUpdates' | 'downloadUpdate' | 'quitAndInstall' | 'autoDownload' | 'autoInstallOnAppQuit' | 'autoRunAppAfterInstall' | 'allowPrerelease' | 'allowDowngrade' | 'disableWebInstaller' | 'on'>;
 
 interface UpdateUI {
+  onVersion?: (version: string | null) => void;
   show: (options: {
     message: string;
     detail?: string;
@@ -11,9 +13,11 @@ interface UpdateUI {
   }) => Promise<boolean>;
   showProgress: (fraction: number) => void;
   hasActiveWork: () => boolean;
+  record?: (event: DiagnosticEvent) => void;
 }
 
 export class AppUpdates {
+  availableVersion: string | null = null;
   private pending: Promise<void> | null = null;
   private downloadedVersion: string | null = null;
   private downloading = false;
@@ -32,6 +36,7 @@ export class AppUpdates {
     updater.on('error', (error: Error) => {
       if (!this.installing) return;
       this.installing = false;
+      ui.record?.({ action: 'update-install', result: 'failed', reason: diagnosticReason(error) });
       console.warn('[updates] Installer could not be started:', error.name);
       void this.ui.show({ type: 'warning', message: '无法启动更新安装程序', detail: '请从 GitHub Releases 下载新版安装包。' });
     });
@@ -45,10 +50,17 @@ export class AppUpdates {
 
   private async checkAndPrompt(manual: boolean): Promise<void> {
     let downloadRequested = false;
+    let phase: DiagnosticEvent['action'] = 'update-check';
+    let phaseStarted = Date.now();
     try {
       if (!this.downloadedVersion) {
         const result = await this.updater.checkForUpdates();
         if (!result?.isUpdateAvailable) {
+          if (result) {
+            this.availableVersion = null;
+            this.ui.onVersion?.(null);
+          }
+          this.ui.record?.({ action: 'update-check', result: 'ok', elapsedMs: Date.now() - phaseStarted });
           if (manual) await this.ui.show({ message: '当前已是最新版本' });
           return;
         }
@@ -58,6 +70,9 @@ export class AppUpdates {
         if (!/^\d+\.\d+\.\d+$/.test(version) || files.length !== 1 || files[0].url !== installer || !/^[A-Za-z0-9+/]{86}==$/.test(files[0].sha512)) {
           throw new Error('Unexpected update manifest');
         }
+        this.ui.record?.({ action: 'update-check', result: 'ok', elapsedMs: Date.now() - phaseStarted });
+        this.availableVersion = version;
+        this.ui.onVersion?.(version);
         downloadRequested = await this.ui.show({
           type: 'question',
           message: `Sigma Desk ${version} 可以更新了`,
@@ -67,10 +82,13 @@ export class AppUpdates {
         if (!downloadRequested) return;
 
         this.downloading = true;
+        phase = 'update-download';
+        phaseStarted = Date.now();
         this.ui.showProgress(0);
         try {
           await this.updater.downloadUpdate();
           this.downloadedVersion = version;
+          this.ui.record?.({ action: 'update-download', result: 'ok', elapsedMs: Date.now() - phaseStarted });
         } finally {
           this.downloading = false;
           this.ui.showProgress(-1);
@@ -89,9 +107,13 @@ export class AppUpdates {
         return;
       }
       this.installing = true;
+      phase = 'update-install';
+      phaseStarted = Date.now();
+      this.ui.record?.({ action: 'update-install', result: 'started' });
       this.updater.quitAndInstall(false, true);
     } catch (error) {
       this.installing = false;
+      this.ui.record?.({ action: phase, result: 'failed', reason: diagnosticReason(error), elapsedMs: Date.now() - phaseStarted });
       console.warn('[updates] Update request failed:', error instanceof Error ? error.name : 'Unknown error');
       if (manual || downloadRequested) {
         await this.ui.show({

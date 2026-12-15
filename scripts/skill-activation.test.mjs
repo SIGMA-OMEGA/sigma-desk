@@ -22,7 +22,12 @@ test('skill changes require a direct request or the confirmation option', async 
   const { piUserQuestion, readQuestionAnswers } = await loadTs('../electron/user-question.ts');
   const registration = new Map();
   let beforeStart;
-  registerCore({ registerTool: (tool) => registration.set(tool.name, tool), on: (_, fn) => { beforeStart = fn; } });
+  registerCore({
+    registerTool: (tool) => registration.set(tool.name, tool),
+    on: (name, fn) => {
+      if (name === 'before_agent_start') beforeStart = fn;
+    },
+  });
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (url, request) => {
     calls.push([url, JSON.parse(request.body)]);

@@ -67,13 +67,102 @@ export function listWorkspaceTree(rootPath: string, maxDepth = 3): WorkspaceNode
   return walk(rootPath, 0);
 }
 
-export function readWorkspaceFilePreview(filePath: string, maxBytes = 120_000): {
+function resolveWorkspaceFallbackFile(filePath: string, projectRoot: string): string | null {
+  if (!projectRoot || !fs.existsSync(projectRoot)) return null;
+  const rootResolved = path.resolve(projectRoot);
+  const rootNorm = rootResolved.replace(/\\/g, '/').replace(/\/$/, '');
+  const inputNorm = filePath.replace(/\\/g, '/');
+  const lowerRoot = rootNorm.toLowerCase();
+  const lowerInput = inputNorm.toLowerCase();
+
+  const relPart = lowerInput.startsWith(`${lowerRoot}/`)
+    ? inputNorm.slice(rootNorm.length + 1)
+    : inputNorm.replace(/^[A-Za-z]:[\\/]/, '').replace(/^\/+/, '');
+  const rawSegments = relPart.split('/').filter(Boolean);
+  if (rawSegments.length === 0) return null;
+
+  // Strip duplicated project root tail segments (e.g. `ops-nn/splitfmm/src/a.cpp` when root is `...\ops-nn\splitfmm`)
+  const rootSegments = rootNorm.split('/').filter(Boolean);
+  for (let stripCount = 1; stripCount <= Math.min(2, rootSegments.length, rawSegments.length - 1); stripCount++) {
+    const tail = rootSegments.slice(-stripCount).map((s) => s.toLowerCase());
+    const head = rawSegments.slice(0, stripCount).map((s) => s.toLowerCase());
+    if (tail.every((seg, idx) => seg === head[idx])) {
+      const candidate = path.join(rootResolved, ...rawSegments.slice(stripCount));
+      try {
+        if (fs.statSync(candidate).isFile()) return candidate;
+      } catch {
+        // continue fallback search
+      }
+    }
+  }
+
+  const targetSuffix = `/${rawSegments.join('/').toLowerCase()}`;
+  const targetName = rawSegments[rawSegments.length - 1].toLowerCase();
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: rootResolved, depth: 0 }];
+  let scanned = 0;
+  let uniqueByName: string | null = null;
+  let multipleByName = false;
+
+  while (stack.length > 0 && scanned < 4000) {
+    const { dir, depth } = stack.pop()!;
+    if (depth > 10) continue;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      scanned += 1;
+      if (scanned >= 4000) break;
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIRS.has(entry.name)) {
+          stack.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+        }
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const fullPath = path.join(dir, entry.name);
+      const relLower = `/${path.relative(rootResolved, fullPath).replace(/\\/g, '/').toLowerCase()}`;
+      if (rawSegments.length > 1 && relLower.endsWith(targetSuffix)) {
+        return fullPath;
+      }
+      if (entry.name.toLowerCase() === targetName) {
+        if (uniqueByName === null) {
+          uniqueByName = fullPath;
+        } else {
+          multipleByName = true;
+        }
+      }
+    }
+  }
+
+  if (uniqueByName && !multipleByName) return uniqueByName;
+  return null;
+}
+
+export function readWorkspaceFilePreview(
+  filePath: string,
+  maxBytes = 120_000,
+  projectRoot?: string
+): {
   content: string;
   truncated: boolean;
   size: number;
+  resolvedPath?: string;
 } {
-  const stat = fs.statSync(filePath);
-  const fd = fs.openSync(filePath, 'r');
+  let targetPath = filePath;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(targetPath);
+  } catch (err) {
+    const fallback = projectRoot ? resolveWorkspaceFallbackFile(filePath, projectRoot) : null;
+    if (!fallback) throw err;
+    targetPath = fallback;
+    stat = fs.statSync(targetPath);
+  }
+  if (!stat.isFile()) throw new Error('无法预览非文件路径');
+  const fd = fs.openSync(targetPath, 'r');
   try {
     const len = Math.min(stat.size, maxBytes);
     const buf = Buffer.alloc(len);
@@ -82,6 +171,7 @@ export function readWorkspaceFilePreview(filePath: string, maxBytes = 120_000): 
       content: buf.toString('utf-8'),
       truncated: stat.size > maxBytes,
       size: stat.size,
+      resolvedPath: targetPath,
     };
   } finally {
     fs.closeSync(fd);
@@ -204,7 +294,7 @@ export async function getGitStatus(cwd: string): Promise<{
 export async function getGitFileDiff(cwd: string, filePath?: string): Promise<string> {
   try {
     const { base } = await resolveDiffBase(cwd);
-    const diff = await runGit(cwd, 'diff', base, '--no-color', ...diffOptions, '--', filePath ?? '.');
+    const diff = await runGit(cwd, '-c', 'core.quotePath=false', 'diff', base, '--no-color', ...diffOptions, '--', filePath ?? '.');
     if (diff.trim() || !filePath) return diff;
     const untracked = await runGit(cwd, 'ls-files', '-z', '--others', '--exclude-standard', '--', filePath);
     if (!untracked.split('\0').includes(filePath)) return '';

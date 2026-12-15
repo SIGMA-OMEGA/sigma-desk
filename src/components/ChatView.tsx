@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { compactionStatus } from '../compaction-status';
 import {
   Folder,
+  FolderOpen,
   MoreHorizontal,
   ArrowUpRight,
   GitBranch,
@@ -15,7 +17,7 @@ import {
   ArrowDown,
   MessageCircle,
 } from 'lucide-react';
-import { CompactionNotice, MessageItem } from './MessageItem';
+import { CompactionNotice, LiveThinkingStatus, MessageItem, RunChecklist } from './MessageItem';
 import { Composer } from './Composer';
 import { ChangedFilesCard } from './ChangedFilesCard';
 import { ChatTextActions } from './ChatTextActions';
@@ -26,6 +28,8 @@ import { LiveDotsIcon } from './LiveDotsIcon';
 import type { BrowserTabInfo } from '../../electron/browser-protocol';
 import { matchTurnReviews } from '../turn-reviews';
 import { observedSkills } from '../skill-activity';
+import { previewPdfWorkbookChecklist } from '../task-checklist';
+import type { DiffReviewComment } from '../diff-comments';
 import { STANDALONE_CONVERSATIONS_PROJECT_ID } from '../types/pi';
 import type {
   AgentEngine,
@@ -45,6 +49,7 @@ import type {
   QueuedMessageMode,
   RightPanelTab,
   SendMessageShortcut,
+  TelemetryDisplayMode,
   ThreadItem,
   ThreadRuntimeData,
   TurnChangesRecord,
@@ -53,7 +58,10 @@ import type {
 
 interface ChatViewProps {
   project: ProjectItem | null;
+  projectMissing?: boolean;
+  onChangeProjectFolder?: (projectId: string) => void;
   thread: ThreadItem | null;
+  allThreads?: ThreadItem[];
   isDraftNewChat?: boolean;
   projects: ProjectItem[];
   cliProviders?: CliProviderConfig[];
@@ -85,9 +93,14 @@ interface ChatViewProps {
   queuedMessageMode?: QueuedMessageMode;
   sendMessageShortcut?: SendMessageShortcut;
   conversationSteps?: 'default' | 'verbose';
+  telemetryEnabled?: boolean;
+  telemetryMode?: TelemetryDisplayMode;
   draftText: string;
   attachments: AttachmentItem[];
   setAttachments: React.Dispatch<React.SetStateAction<AttachmentItem[]>>;
+  diffComments?: DiffReviewComment[];
+  onRemoveDiffComment?: (commentId: string) => void;
+  onClearDiffComments?: () => void;
   onDraftChange: (text: string) => void;
   onAddProject: () => void;
   onCreateThread: (projectId: string) => void;
@@ -97,10 +110,11 @@ interface ChatViewProps {
   onExportHtml: () => void;
   onRestartRuntime: () => void;
   onToggleRightPanel: (tab?: RightPanelTab) => void;
-  onOpenChangedFileDiff: (filePath: string | null, recordId?: string) => void;
+  onOpenChangedFileDiff: (filePath: string | null, recordId?: string, line?: number) => void;
   codeReviewEnabled: boolean;
   codeReviewDialog: ExtensionUIDialogRequest | null;
   onOpenCodeReview: (instructions: string) => void;
+  onContinueText?: () => void;
   onSend: (
     text: string,
     attachments: AttachmentItem[],
@@ -133,7 +147,10 @@ interface ChatViewProps {
 
 export const ChatView: React.FC<ChatViewProps> = ({
   project,
+  projectMissing = false,
+  onChangeProjectFolder,
   thread,
+  allThreads = [],
   isDraftNewChat = false,
   projects,
   cliProviders,
@@ -165,9 +182,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
   queuedMessageMode = 'steer',
   sendMessageShortcut = 'enter',
   conversationSteps = 'default',
+  telemetryEnabled = true,
+  telemetryMode = 'bar',
   draftText,
   attachments,
   setAttachments,
+  diffComments = [],
+  onRemoveDiffComment,
+  onClearDiffComments,
   onDraftChange,
   onAddProject,
   onCreateThread,
@@ -181,6 +203,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   codeReviewEnabled,
   codeReviewDialog,
   onOpenCodeReview,
+  onContinueText,
   onSend,
   onAbort,
   onClearQueue,
@@ -412,13 +435,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
           codeReviewEnabled={codeReviewEnabled}
           onOpenCodeReview={onOpenCodeReview}
           rules={rules}
+          managedSkills={managedSkills}
           plugins={plugins}
+          allThreads={allThreads}
           mediaModels={mediaModels}
           defaultImageModelId={defaultImageModelId}
           defaultVideoModelId={defaultVideoModelId}
           activeProjectId={draftProjectId}
           onOpenRules={onOpenRules}
           onOpenMediaModels={onOpenMediaModels}
+          onOpenSideChat={() => onAskAboutQuote('')}
           queuedSteering={[]}
           queuedFollowUp={[]}
           pendingDialog={codeReviewDialog}
@@ -444,13 +470,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const engineLabel =
     activeProviderCfg?.displayName ||
     (activeEngine === 'agy' ? 'Antigravity' : activeEngine === 'codex' ? 'Codex' : activeEngine === 'pi' ? 'Pi' : activeEngine);
-  const waitingForAssistant = runtime.isStreaming &&
-    !runtime.messages.findLast((message) => message.role === 'assistant')?.isStreaming;
+  const { waiting: waitingForAssistant, inlineId, standalone, warning, continueId } = compactionStatus(runtime);
+  const pendingMessage = runtime.messages.at(-1);
+  const waitingChecklist = waitingForAssistant && pendingMessage?.role === 'user'
+    ? previewPdfWorkbookChecklist(pendingMessage.text)
+    : undefined;
   const waitingLabel = status?.state === 'starting'
     ? `正在启动 ${engineLabel}…`
     : runtime.preparingPrompt
       ? '正在准备对话…'
-      : '等待模型回复…';
+      : '';
+  const waitingIsThinking = status?.state !== 'starting' && !runtime.preparingPrompt;
 
   return (
     <div className="canvas-primary">
@@ -695,15 +725,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
               }
               const skillCatalog = [...managedSkills, ...plugins.flatMap((plugin) => plugin.skills)];
               let invokedSkill: string | undefined;
+              let userPrompt = '';
               return runtime.messages.map((msg, msgIdx) => {
-                if (msg.role === 'user') invokedSkill = msg.invokedSkill;
+                if (msg.role === 'user') {
+                  invokedSkill = msg.invokedSkill;
+                  userPrompt = msg.text;
+                }
                 const skillNames = msg.role === 'assistant'
                   ? observedSkills(invokedSkill, msg.tools ?? [], skillCatalog)
                   : [];
                 const currentUserOrd = msg.role === 'user' ? ++userOrd : -1;
-                const compactionInTurnId = runtime.isCompacting
-                  ? runtime.messages.find((m) => m.role === 'assistant' && m.isStreaming)?.id
-                  : undefined;
                 const record = reviewsByMessage.get(msg.id);
                 const showGitFallback = turnReviews.length === 0 && !runtime.isStreaming &&
                   msgIdx === lastAssistantIdx && gitReviewFiles.length > 0;
@@ -711,11 +742,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <MessageItem
                     key={msg.id}
                     message={msg}
-                    compacting={msg.id === compactionInTurnId}
+                    currentModel={runtime.currentModel}
+                    onContinueText={msg.id === continueId && activeEngine === 'pi' && !projectMissing ? onContinueText : undefined}
+                    initialChecklist={runtime.isStreaming && msg.isStreaming && !msg.mediaProgress && msgIdx === lastAssistantIdx
+                      ? previewPdfWorkbookChecklist(userPrompt)
+                      : undefined}
+                    compacting={msg.id === inlineId}
+                    compactionLabel={msg.id === inlineId ? runtime.activeStatusText : undefined}
                     conversationSteps={conversationSteps}
                     onCopy={onCopyText}
                     onBranchToNewChat={onBranchToNewChat}
                     skillNames={skillNames}
+                    projectPath={project?.path}
+                    changedFiles={record?.files ?? (showGitFallback ? gitReviewFiles : undefined)}
+                    onOpenChangedCode={record || showGitFallback
+                      ? (filePath, line) => onOpenChangedFileDiff(filePath, record?.id, line)
+                      : undefined}
                     onUndoToMessage={
                       msg.role === 'user' && onRequestUndoMessage
                         ? () => onRequestUndoMessage(msgIdx, currentUserOrd)
@@ -725,10 +767,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       <ChangedFilesCard
                         key={record.id}
                         files={record.files}
+                        projectPath={project?.path}
                         onReview={(filePath) => onOpenChangedFileDiff(filePath, record.id)}
                       />
                     ) : showGitFallback ? (
-                      <ChangedFilesCard files={gitReviewFiles} source="git" onReview={onOpenChangedFileDiff} />
+                      <ChangedFilesCard
+                        files={gitReviewFiles}
+                        source="git"
+                        projectPath={project?.path}
+                        onReview={onOpenChangedFileDiff}
+                      />
                     ) : undefined}
                   />
                 );
@@ -785,18 +833,29 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </div>
             </div>
           ) : null}
-          {runtime.isCompacting && !runtime.messages.some((m) => m.role === 'assistant' && m.isStreaming) && (
-            <CompactionNotice pending />
+          {standalone && (
+            <CompactionNotice pending label={runtime.activeStatusText} />
           )}
           {waitingForAssistant && (
-            <div className="chat-awaiting-reply" role="status">
-              <span className="thread-status-dot" aria-hidden="true" />
-              {waitingLabel}
-            </div>
+            waitingIsThinking ? (
+              <LiveThinkingStatus waitingFor={runtime.currentModel} startedAt={runtime.runStartedAt} />
+            ) : (
+              <div className="chat-awaiting-reply" role="status">
+                <span className="thread-status-dot" aria-hidden="true" />
+                {waitingLabel}
+              </div>
+            )
           )}
+          {waitingChecklist && <RunChecklist items={waitingChecklist} isStreaming following preview />}
           {!runtime.isStreaming && turnReviews.length === 0 &&
             !runtime.messages.some((m) => m.role === 'assistant') && (
-              <ChangedFilesCard key={thread.id} files={gitReviewFiles} source="git" onReview={onOpenChangedFileDiff} />
+              <ChangedFilesCard
+                key={thread.id}
+                files={gitReviewFiles}
+                source="git"
+                projectPath={project?.path}
+                onReview={onOpenChangedFileDiff}
+              />
             )}
         </ChatTextActions>
         </div>
@@ -813,9 +872,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
       </div>
 
+      {/* Missing Project Folder Quiet Notice */}
+      {projectMissing && project && (
+        <div className="chat-missing-project-banner" role="status">
+          <div className="chat-missing-project-text">
+            <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" />
+            <span>
+              本地文件夹已被删除或移动（<code>{project.path}</code>），当前仅可查看历史对话。
+            </span>
+          </div>
+          {onChangeProjectFolder && (
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: '4px 10px', fontSize: 12, flexShrink: 0 }}
+              onClick={() => onChangeProjectFolder(project.id)}
+            >
+              更改项目目录…
+            </button>
+          )}
+        </div>
+      )}
+
+      {warning && !projectMissing && <div className="chat-missing-project-banner" role="status">{warning}</div>}
       {/* Bottom Floating Codex Composer */}
       <Composer
-        disabled={!thread}
+        disabled={!thread || projectMissing}
         threadId={thread.id}
         isStreaming={runtime.isStreaming}
         engine={activeEngine}
@@ -848,18 +930,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
         sendMessageShortcut={sendMessageShortcut}
         stats={runtime.stats}
         telemetry={runtime.telemetry}
+        telemetryEnabled={telemetryEnabled}
+        telemetryMode={telemetryMode}
         turnCount={runtime.messages.filter((m) => m.role === 'user').length}
         commands={runtime.commands}
         codeReviewEnabled={codeReviewEnabled}
         onOpenCodeReview={onOpenCodeReview}
         rules={rules}
+        managedSkills={managedSkills}
         plugins={plugins}
+        allThreads={allThreads}
+        projects={projects}
         mediaModels={mediaModels}
         defaultImageModelId={defaultImageModelId}
         defaultVideoModelId={defaultVideoModelId}
         activeProjectId={project?.id ?? null}
         onOpenRules={onOpenRules}
         onOpenMediaModels={onOpenMediaModels}
+        onOpenSideChat={() => onAskAboutQuote('')}
         queuedSteering={runtime.queuedSteering}
         queuedFollowUp={runtime.queuedFollowUp}
         pendingDialog={runtime.pendingDialogs[0] ?? codeReviewDialog}
@@ -867,6 +955,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         focusSignal={composerFocusSignal}
         attachments={attachments}
         setAttachments={setAttachments}
+        diffComments={diffComments}
+        onRemoveDiffComment={onRemoveDiffComment}
+        onClearDiffComments={onClearDiffComments}
         onDraftChange={onDraftChange}
         onSend={onSend}
         onAbort={onAbort}

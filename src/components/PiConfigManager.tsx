@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cpu,
+  Radar,
   KeyRound,
   LogIn,
   SlidersHorizontal,
@@ -31,6 +32,8 @@ import {
 } from 'lucide-react';
 import { AgentProvidersPanel } from './AgentProvidersPanel';
 import { MediaModelsManager } from './MediaModelsManager';
+import { ModelDiscovery } from './ModelDiscovery';
+import { extraPorts, noKeyPlaceholder } from '../../electron/model-discovery';
 import type { AppSettings } from '../types/pi';
 
 type PiConfigFileName =
@@ -308,15 +311,6 @@ function maskSecret(val: string): string {
   return `${val.slice(0, 6)}••••••${val.slice(-4)}`;
 }
 
-function extractHostPreview(url?: string): string {
-  if (!url?.trim()) return '';
-  try {
-    return new URL(url.trim()).host;
-  } catch {
-    return url.trim().replace(/^https?:\/\//i, '').split('/')[0] || '';
-  }
-}
-
 export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
   settings,
   onSaveAppSettings,
@@ -342,6 +336,7 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
   // New model form inside expanded provider
   const [manualModelFormOpen, setManualModelFormOpen] = useState(false);
   const [modelsDirty, setModelsDirty] = useState(false);
+  const [discoveryOpen, setDiscoveryOpen] = useState(false);
   const [newModelId, setNewModelId] = useState('');
   const [newModelName, setNewModelName] = useState('');
   const [newModelCtx, setNewModelCtx] = useState('128000');
@@ -514,6 +509,22 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
     }
   };
 
+  const scanLocal = async (ports: number[]) => {
+    if (modelsDirtyRef.current || draftNewProvider || sourceDirtyRef.current) {
+      throw new Error('请先保存或取消当前模型编辑，再检测本机服务。');
+    }
+    if (ports.join() !== extraPorts(settings.localModelPorts).join()) {
+      await onSaveAppSettings({ localModelPorts: ports }, '已保存本机端口');
+    }
+    const result = await window.piDesktop?.discoverLocalModels(true).catch(() => undefined);
+    if (!result) throw new Error('检测失败，请检查 Pi CLI 和本机模型服务。');
+    if (result.error) throw new Error(result.error);
+    if (!result.found) return '未发现对话模型，请确认服务已启动，端口正确且已加载模型。';
+    await reloadAll(true, true);
+    window.dispatchEvent(new CustomEvent('pi-config-updated', { detail: { fileName: 'models.json', localScan: true } }));
+    return '检测到 ' + result.found + ' 个对话模型，新增 ' + result.added + ' 个。已有配置已保留。';
+  };
+
   useEffect(() => {
     reloadAll(true, false);
     const onFocus = () => {
@@ -636,6 +647,7 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
     setManualModelFormOpen(false);
     setNewModelId('');
     setNewModelName('');
+    setNewModelReasoning(true);
   };
 
   const buildSyncedModelsDoc = (
@@ -678,7 +690,29 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
     resetTransientModelPanels();
   };
 
+  const importServer = (baseUrl: string, key: string, models: CustomModelEntry[]) => {
+    if (draftNewProvider || modelsDirtyRef.current || sourceDirtyRef.current) {
+      throw new Error('请先保存或取消当前模型编辑，再导入发现的服务。');
+    }
+    if (Object.values(modelsDoc.providers).some(p => p.baseUrl?.trim().replace(/\/+$/, '') === baseUrl)) {
+      throw new Error('此地址已配置，请在对应提供商中获取模型列表。');
+    }
+    const host = new URL(baseUrl).host.replace(/:/g, '-');
+    let name = host;
+    for (let suffix = 2; name in modelsDoc.providers; suffix++) name = host + '-' + suffix;
+    setRevealedProviderKeys(prev => ({ ...prev, __new__: false }));
+    resetTransientModelPanels();
+    setDraftNewProvider({
+      name, baseUrl, api: 'openai-completions', apiKey: key || noKeyPlaceholder, models: [],
+    });
+    setExpandedProviderId('__new__');
+    setRemoteModels(models);
+    setRemoteModelsOpen(true);
+    setDiscoveryOpen(false);
+  };
+
   const handleStartNewProvider = () => {
+    setDiscoveryOpen(false);
     resetTransientModelPanels();
     setDraftNewProvider({
       name: '',
@@ -691,6 +725,7 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
   };
 
   const handleDuplicateProvider = (pid: string) => {
+    setDiscoveryOpen(false);
     const source = modelsDoc.providers[pid];
     if (!source) return;
     resetTransientModelPanels();
@@ -783,7 +818,7 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
     try {
       const res = await window.piDesktop?.fetchProviderModels({
         baseUrl: cur.baseUrl,
-        apiKey: cur.apiKey,
+        apiKey: cur.apiKey === noKeyPlaceholder ? undefined : cur.apiKey,
         api: cur.api,
       });
       if (res?.ok) {
@@ -977,6 +1012,7 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
       });
       setNewModelId('');
       setNewModelName('');
+      setNewModelReasoning(true);
       setManualModelFormOpen(false);
       return;
     }
@@ -997,6 +1033,7 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
     setModelsDoc(next);
     setNewModelId('');
     setNewModelName('');
+    setNewModelReasoning(true);
     setManualModelFormOpen(false);
     await saveJsonFile('models.json', next, `已添加模型 ${mid} 并自动生效`);
   };
@@ -1322,8 +1359,8 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                   <input
                     className="input-field"
                     type={keyRevealed ? 'text' : 'password'}
-                    placeholder="sk-... 或环境变量如 $DEEPSEEK_API_KEY"
-                    value={provider.apiKey ?? ''}
+                    placeholder={provider.apiKey === noKeyPlaceholder ? '无需密钥' : 'sk-... 或环境变量如 $DEEPSEEK_API_KEY'}
+                    value={provider.apiKey === noKeyPlaceholder ? '' : provider.apiKey ?? ''}
                     onChange={(e) => onChangeField({ apiKey: e.target.value })}
                   />
                   <button
@@ -1341,7 +1378,7 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                     type="button"
                     className="icon-btn-sm"
                     style={{ width: 32, height: 32, flexShrink: 0 }}
-                    disabled={!provider.apiKey}
+                    disabled={!provider.apiKey || provider.apiKey === noKeyPlaceholder}
                     onClick={() => handleCopyProviderApiKey(targetId, provider.apiKey)}
                     title="复制 API Key"
                   >
@@ -1622,105 +1659,124 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                 </div>
               )
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div className="pi-added-models-list">
                 {modelsList.map((m) => {
                   const hasVision = (m.input ?? ['text']).includes('image');
                   const resultKey = `${targetId}:${m.id}`;
                   const testRes = modelTestResults[resultKey];
                   const isTestingThis = testingModelKey === resultKey;
                   return (
-                    <div key={m.id} className="pi-added-model-row" style={{ alignItems: 'flex-start' }}>
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontWeight: 600, fontSize: 13 }}>
-                          {m.name || m.id}
-                          {m.name && m.name !== m.id && (
-                            <code style={{ fontSize: 11.5, color: '#64748b', fontWeight: 400, marginLeft: 6 }}>
-                              {m.id}
-                            </code>
-                          )}
-                        </div>
-                        <div className="pi-model-meta-row">
-                          <span>
-                            上下文 {(m.contextWindow ?? 128000).toLocaleString()} · 最大输出{' '}
-                            {(m.maxTokens ?? 16384).toLocaleString()}
-                          </span>
-                          <button
-                            type="button"
-                            className={`pi-cap-toggle ${m.reasoning ? 'on' : ''}`}
-                            onClick={() => handleToggleModelCapability(targetId, m.id, 'reasoning')}
-                            title={
-                              m.reasoning
-                                ? '已开启推理思考（支持切换推理等级），点击关闭'
-                                : '当前未开启推理思考，点击开启以启用推理等级切换'
-                            }
-                          >
-                            {m.reasoning ? <Check size={11} /> : null}
-                            <span>推理思考</span>
-                          </button>
-                          <button
-                            type="button"
-                            className={`pi-cap-toggle ${hasVision ? 'on' : ''}`}
-                            onClick={() => handleToggleModelCapability(targetId, m.id, 'vision')}
-                            title={hasVision ? '已支持图片输入，点击关闭' : '点击开启图片输入'}
-                          >
-                            {hasVision ? <Check size={11} /> : null}
-                            <span>图片输入</span>
-                          </button>
-                        </div>
-                        {testRes && (
-                          <div
-                            style={{
-                              marginTop: 6,
-                              padding: '5px 8px',
-                              borderRadius: 6,
-                              fontSize: 11.8,
-                              lineHeight: 1.45,
-                              background: testRes.ok ? '#f0fdf4' : '#fef2f2',
-                              border: `1px solid ${testRes.ok ? '#bbf7d0' : '#fecaca'}`,
-                              color: testRes.ok ? '#15803d' : '#b91c1c',
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 500 }}>
-                              {testRes.ok ? <CheckCircle2 size={12.5} /> : <AlertCircle size={12.5} />}
-                              <span>
-                                {testRes.ok
-                                  ? `接口可用${testRes.latencyMs ? ` · ${testRes.latencyMs}ms` : ''}（可直接在对话中使用）`
-                                  : `测试失败：${testRes.error || '无法连通'}`}
-                              </span>
-                            </div>
-                            {testRes.hint && (
-                              <div style={{ marginTop: 3, color: '#92400e', fontWeight: 400 }}>
-                                {testRes.hint}
-                              </div>
+                    <div key={m.id} className="pi-added-model-row">
+                      <div className="pi-added-model-main">
+                        <div className="pi-added-model-info">
+                          <div className="pi-added-model-title">
+                            <span className="pi-added-model-name">{m.name || m.id}</span>
+                            {m.name && m.name !== m.id && (
+                              <code className="pi-added-model-id">{m.id}</code>
                             )}
                           </div>
-                        )}
+                          <div className="pi-model-meta-limits">
+                            上下文 {(m.contextWindow ?? 128000).toLocaleString()} · 最大输出{' '}
+                            {(m.maxTokens ?? 16384).toLocaleString()}
+                          </div>
+                        </div>
+
+                        <div className="pi-added-model-controls">
+                          <div className="pi-model-cap-group">
+                            <button
+                              type="button"
+                              className={`pi-cap-toggle ${m.reasoning ? 'on' : ''}`}
+                              onClick={() => handleToggleModelCapability(targetId, m.id, 'reasoning')}
+                              title={
+                                m.reasoning
+                                  ? '已开启推理思考（支持切换推理等级），点击关闭'
+                                  : '当前未开启推理思考，点击开启以启用推理等级切换'
+                              }
+                            >
+                              {m.reasoning ? <Check size={11} strokeWidth={2.3} /> : null}
+                              <span>推理</span>
+                            </button>
+                            <button
+                              type="button"
+                              className={`pi-cap-toggle ${hasVision ? 'on' : ''}`}
+                              onClick={() => handleToggleModelCapability(targetId, m.id, 'vision')}
+                              title={hasVision ? '已支持图片输入，点击关闭' : '点击开启图片输入'}
+                            >
+                              {hasVision ? <Check size={11} strokeWidth={2.3} /> : null}
+                              <span>图片</span>
+                            </button>
+                          </div>
+
+                          <span className="pi-model-ctrl-divider" aria-hidden="true" />
+
+                          <div className="pi-added-model-actions">
+                            <button
+                              type="button"
+                              className={`pi-model-test-btn${
+                                isTestingThis
+                                  ? ' is-testing'
+                                  : testRes?.ok
+                                    ? ' is-ok'
+                                    : testRes && !testRes.ok
+                                      ? ' is-err'
+                                      : ''
+                              }`}
+                              disabled={Boolean(testingModelKey)}
+                              onClick={() => void handleTestModel(targetId, m.id)}
+                              title={
+                                testRes?.ok
+                                  ? `接口可用${testRes.latencyMs ? `（${testRes.latencyMs}ms）` : ''}，点击重新测试`
+                                  : '发送最小测试请求，验证该模型 ID 能否正常对话调用'
+                              }
+                            >
+                              {isTestingThis ? (
+                                <RefreshCw size={12} className="spin" />
+                              ) : testRes?.ok ? (
+                                <Check size={12} strokeWidth={2.2} />
+                              ) : testRes && !testRes.ok ? (
+                                <AlertCircle size={12} />
+                              ) : (
+                                <Zap size={12} />
+                              )}
+                              <span>
+                                {isTestingThis
+                                  ? '测试中'
+                                  : testRes?.ok
+                                    ? testRes.latencyMs
+                                      ? `${testRes.latencyMs}ms`
+                                      : '可用'
+                                    : testRes && !testRes.ok
+                                      ? '重试'
+                                      : '测试'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              className="pi-model-del-btn"
+                              onClick={() => handleRemoveModelFromProvider(targetId, m.id)}
+                              title="删除模型"
+                              aria-label={`删除模型 ${m.name || m.id}`}
+                            >
+                              <Trash2 size={13.5} />
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ padding: '3px 9px', fontSize: 11.8, height: 26 }}
-                          disabled={Boolean(testingModelKey)}
-                          onClick={() => void handleTestModel(targetId, m.id)}
-                          title="发送最小测试请求，验证该模型 ID 能否正常对话调用"
-                        >
-                          {isTestingThis ? (
-                            <RefreshCw size={11.5} className="spin" />
-                          ) : (
-                            <Zap size={11.5} />
+
+                      {testRes && (!testRes.ok || testRes.hint) && (
+                        <div className={`pi-model-test-note${testRes.ok ? ' is-hint' : ' is-err'}`}>
+                          {!testRes.ok && (
+                            <div className="pi-model-test-note-main">
+                              <AlertCircle size={12.5} />
+                              <span>测试失败：{testRes.error || '无法连通'}</span>
+                            </div>
                           )}
-                          <span>{isTestingThis ? '测试中' : '测试'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn-sm"
-                          onClick={() => handleRemoveModelFromProvider(targetId, m.id)}
-                          title="删除模型"
-                        >
-                          <Trash2 size={13} color="#dc2626" />
-                        </button>
-                      </div>
+                          {testRes.hint && (
+                            <div className="pi-model-test-note-hint">{testRes.hint}</div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1863,76 +1919,45 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
           {/* ============ 1. 模型（对话模型 / 生图模型 / 生视频模型） ============ */}
           {subTab === 'models' && (
             <>
-              <div
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  padding: 4,
-                  borderRadius: 10,
-                  background: 'var(--bg-subtle)',
-                  border: '1px solid var(--border-card)',
-                  marginBottom: 14,
-                }}
-              >
-                {(
-                  [
-                    { id: 'chat', label: '对话模型', icon: Cpu, count: providerIds.length },
-                    {
-                      id: 'image',
-                      label: '生图模型 (@image)',
-                      icon: ImageIcon,
-                      count: (settings.mediaModels ?? []).filter((m) => m.kind === 'image').length,
-                    },
-                    {
-                      id: 'video',
-                      label: '生视频模型 (@video)',
-                      icon: VideoIcon,
-                      count: (settings.mediaModels ?? []).filter((m) => m.kind === 'video').length,
-                    },
-                  ] as const
-                ).map((tab) => {
-                  const Icon = tab.icon;
-                  const active = modelCategory === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setModelCategory(tab.id)}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        padding: '6px 12px',
-                        borderRadius: 7,
-                        border: 'none',
-                        cursor: 'pointer',
-                        fontSize: 12.5,
-                        fontWeight: active ? 600 : 500,
-                        background: active ? 'var(--bg-elevated)' : 'transparent',
-                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                        boxShadow: active ? '0 1px 2px rgba(15, 23, 42, 0.08)' : 'none',
-                        transition: 'all 0.12s ease',
-                      }}
-                    >
-                      <Icon size={13.5} />
-                      <span>{tab.label}</span>
-                      {tab.count > 0 && (
-                        <span
-                          style={{
-                            fontSize: 11,
-                            padding: '0 5px',
-                            borderRadius: 999,
-                            background: active ? 'var(--accent-blue-soft)' : 'var(--bg-hover)',
-                            color: active ? 'var(--accent-blue)' : 'var(--text-secondary)',
-                          }}
-                        >
-                          {tab.count}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+              <div className="pi-model-category-tabs-wrap">
+                <div className="pi-model-category-tabs">
+                  {(
+                    [
+                      { id: 'chat', label: '对话模型', icon: Cpu, count: providerIds.length },
+                      {
+                        id: 'image',
+                        label: '生图模型 (@image)',
+                        icon: ImageIcon,
+                        count: (settings.mediaModels ?? []).filter((m) => m.kind === 'image').length,
+                      },
+                      {
+                        id: 'video',
+                        label: '生视频模型 (@video)',
+                        icon: VideoIcon,
+                        count: (settings.mediaModels ?? []).filter((m) => m.kind === 'video').length,
+                      },
+                    ] as const
+                  ).map((tab) => {
+                    const Icon = tab.icon;
+                    const active = modelCategory === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        className={`pi-model-category-tab${active ? ' active' : ''}`}
+                        onClick={() => setModelCategory(tab.id)}
+                      >
+                        <Icon size={13.5} />
+                        <span>{tab.label}</span>
+                        {tab.count > 0 && (
+                          <span className="pi-model-category-count">
+                            {tab.count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               {modelCategory === 'image' ? (
@@ -1955,22 +1980,29 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                 />
               ) : (
             <div className="pi-config-panel">
-              <div className="pi-config-panel-head">
-                <div>
-                  <div className="pi-config-panel-title">自定义大模型与提供商（models.json）</div>
-                  <div className="pi-config-panel-desc">
-                    点击任意提供商行即可展开编辑连接与模型；保存后自动生效，无需重启。
-                  </div>
+              <div className="pi-config-panel-head provider-toolbar">
+                <div className="pi-config-panel-title">模型提供商</div>
+                <div className="provider-actions">
+                  <button type="button" className="btn" aria-expanded={discoveryOpen}
+                    aria-controls={discoveryOpen ? 'model-discovery' : undefined}
+                    onClick={() => setDiscoveryOpen(open => !open)}>
+                    <Radar size={15} /> 发现模型
+                    <ChevronDown size={13} />
+                  </button>
+                  <button type="button" className="btn btn-primary" onClick={handleStartNewProvider}>
+                    <Plus size={14} /> 新增提供商
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={handleStartNewProvider}
-                >
-                  <Plus size={14} />
-                  <span>新增提供商</span>
-                </button>
               </div>
+              {discoveryOpen && (
+                <ModelDiscovery
+                  settings={settings}
+                  existingBaseUrls={Object.values(modelsDoc.providers).map((p) => p.baseUrl || '')}
+                  onSave={onSaveAppSettings}
+                  onScan={scanLocal}
+                  onConnect={importServer}
+                />
+              )}
 
               <div className="pi-acc-list">
                 {/* Inline New Provider Accordion Card */}
@@ -2037,7 +2069,6 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                     const p = modelsDoc.providers[pid];
                     const isExpanded = expandedProviderId === pid;
                     const modelCount = (p.models ?? []).length;
-                    const hostPreview = extractHostPreview(p.baseUrl);
                     return (
                       <div
                         key={pid}
@@ -2055,9 +2086,6 @@ export const PiConfigManager: React.FC<PiConfigManagerProps> = ({
                             </span>
                             {isExpanded && modelsDirty && (
                               <span className="pi-dirty-pill">未保存</span>
-                            )}
-                            {!isExpanded && hostPreview && (
-                              <span className="pi-acc-host">{hostPreview}</span>
                             )}
                           </div>
 

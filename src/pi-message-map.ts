@@ -1,5 +1,16 @@
 import type { AssistantStep, PlanChecklistItem, ToolActivity, UIMessage } from './types/pi';
 import { nativeSkillInvocation } from './skill-activity';
+import { isImageViewTool } from './run-log';
+
+// Matched by the Pi core extension. Do not interpolate untrusted response text.
+export const CONTINUE_TEXT = '请从上条回答中断处接着写，只补充剩余内容，不重复前文，不调用工具或再次执行操作。';
+
+export function truncationOf(message: any): UIMessage['truncation'] {
+  const reason = message.stopReason ?? message.finish_reason;
+  if (reason !== 'length' && reason !== 'max_tokens') return;
+  if (lastToolBlockIndex(message.content) !== -1 || message.tool_calls?.length || message.function_call) return 'tool';
+  return extractAssistantReply(message.content).trim() ? 'text' : 'empty';
+}
 
 export function extractTextFromContent(content: any): string {
   if (typeof content === 'string') return content;
@@ -16,6 +27,19 @@ export function lastToolBlockIndex(content: unknown): number {
     if (content[i]?.type === 'toolCall') return i;
   }
   return -1;
+}
+
+function isCommentaryBlock(block: any, index: number, lastToolIndex: number): boolean {
+  if (block?.type !== 'text') return false;
+  if (block.sigmaPhase === 'commentary') return true;
+  if (block.sigmaPhase === 'partial_answer' || block.sigmaPhase === 'final_answer') return false;
+  return index < lastToolIndex;
+}
+
+export function extractAssistantReply(content: any): string {
+  if (!Array.isArray(content)) return extractTextFromContent(content);
+  const lastToolIndex = lastToolBlockIndex(content);
+  return extractTextFromContent(content.filter((block, index) => !isCommentaryBlock(block, index, lastToolIndex)));
 }
 
 export function extractThinkingFromContent(content: any): string {
@@ -48,6 +72,30 @@ export function normalizePlanSteps(raw: any): PlanChecklistItem[] {
   return out;
 }
 
+export function applyToolPlan(
+  turn: Pick<UIMessage, 'planSteps' | 'steps'>,
+  tool: ToolActivity
+): void {
+  if (!/^(update_steps|update_plan|todo_write|todowrite|write_todos)$/i.test(tool.name)) return;
+  const args = tool.args ?? {};
+  const nextPlan = normalizePlanSteps(args.steps || args.plan || args.todos || args.entries);
+  if (!nextPlan.length) return;
+  const previous = turn.planSteps?.find((step) => step.status === 'in_progress')?.title;
+  const active = nextPlan.find((step) => step.status === 'in_progress')?.title;
+  turn.planSteps = nextPlan;
+  if (tool.name !== 'update_steps' || !active || active === previous) return;
+
+  const steps = [...(turn.steps ?? [])];
+  const toolIndex = steps.findIndex((step) => step.toolId === tool.id);
+  const insertAt = toolIndex < 0 ? steps.length : toolIndex;
+  const preceding = steps.slice(0, insertAt).findLast((step) => step.kind !== 'thought');
+  const id = `progress_${tool.id}`;
+  if (preceding?.kind === 'commentary' || steps.some((step) => step.id === id)) return;
+  const commentary = typeof args.commentary === 'string' ? args.commentary.trim() : '';
+  steps.splice(insertAt, 0, { kind: 'commentary', id, text: commentary || active });
+  turn.steps = steps;
+}
+
 export function extractImagesFromContent(content: any): Array<{ data: string; mimeType: string }> {
   if (!Array.isArray(content)) return [];
   return content
@@ -68,7 +116,7 @@ export function mapPiAgentMessagesToUI(rawMessages: any[]): UIMessage[] {
   const result: UIMessage[] = [];
   const toolResultByCallId = new Map<
     string,
-    { output: string; isError: boolean; images: Array<{ data: string; mimeType: string }> }
+    { output: string; isError: boolean; durationMs?: number; images: Array<{ data: string; mimeType: string }> }
   >();
 
   for (const m of rawMessages) {
@@ -76,6 +124,7 @@ export function mapPiAgentMessagesToUI(rawMessages: any[]): UIMessage[] {
       toolResultByCallId.set(m.toolCallId, {
         output: extractTextFromContent(m.content),
         isError: Boolean(m.isError),
+        durationMs: typeof m.sigmaDurationMs === 'number' ? m.sigmaDurationMs : undefined,
         images: extractImagesFromContent(m.content),
       });
     }
@@ -103,48 +152,40 @@ export function mapPiAgentMessagesToUI(rawMessages: any[]): UIMessage[] {
     } else if (m.role === 'assistant') {
       lastAssistantStopReason = m.stopReason;
       const lastToolIndex = lastToolBlockIndex(m.content);
-      const text = extractTextFromContent(lastToolIndex < 0 ? m.content : m.content.slice(lastToolIndex + 1));
+      const text = extractAssistantReply(m.content);
       const thinking = extractThinkingFromContent(m.content);
       const tools: ToolActivity[] = [];
       const toolImages: Array<{ data: string; mimeType: string }> = [];
-      const turnSteps: AssistantStep[] = [];
-      let turnPlanSteps: PlanChecklistItem[] | undefined;
+      const prev = result.at(-1);
+      const run: { steps: AssistantStep[]; planSteps?: PlanChecklistItem[] } = {
+        steps: [],
+        planSteps: prev?.role === 'assistant' ? prev.planSteps : undefined,
+      };
 
       if (Array.isArray(m.content)) {
         for (let bIdx = 0; bIdx < m.content.length; bIdx++) {
           const b = m.content[bIdx];
           if (b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
-            turnSteps.push({ kind: 'thought', id: `hist_th_${i}_${bIdx}`, text: b.thinking });
-          } else if (b?.type === 'text' && bIdx < lastToolIndex && typeof b.text === 'string' && b.text.trim()) {
-            turnSteps.push({ kind: 'commentary', id: `hist_note_${i}_${bIdx}`, text: b.text });
+            run.steps.push({ kind: 'thought', id: `hist_th_${i}_${bIdx}`, text: b.thinking });
+          } else if (isCommentaryBlock(b, bIdx, lastToolIndex) && typeof b.text === 'string' && b.text.trim()) {
+            run.steps.push({ kind: 'commentary', id: `hist_note_${i}_${bIdx}`, text: b.text });
           } else if (b?.type === 'toolCall') {
             const res = toolResultByCallId.get(b.id);
             const id = b.id || `tc_${i}_${bIdx}`;
             const toolArgs = b.arguments ?? {};
-            tools.push({
+            const tool: ToolActivity = {
               id,
               name: b.name || 'tool',
               args: toolArgs,
               status: res ? (res.isError ? 'error' : 'done') : 'done',
               output: res?.output,
-            });
-            if (
-              /^(update_steps|update_plan|todo_write|todowrite|write_todos)$/i.test(
-                String(b.name || '')
-              ) &&
-              toolArgs &&
-              typeof toolArgs === 'object'
-            ) {
-              const parsedSteps = normalizePlanSteps(
-                (toolArgs as any).steps ||
-                  (toolArgs as any).plan ||
-                  (toolArgs as any).todos ||
-                  (toolArgs as any).entries
-              );
-              if (parsedSteps.length > 0) turnPlanSteps = parsedSteps;
-            }
-            if (res?.images?.length) toolImages.push(...res.images);
-            turnSteps.push({ kind: 'tool', id: `hist_st_${id}`, toolId: id });
+              durationMs: res?.durationMs,
+              images: res?.images?.length ? res.images : undefined,
+            };
+            tools.push(tool);
+            applyToolPlan(run, tool);
+            if (res?.images?.length && !isImageViewTool(tool)) toolImages.push(...res.images);
+            run.steps.push({ kind: 'tool', id: `hist_st_${id}`, toolId: id });
           }
         }
       }
@@ -155,7 +196,6 @@ export function mapPiAgentMessagesToUI(rawMessages: any[]): UIMessage[] {
           : undefined;
 
       // Merge consecutive assistant tool-loop turns into one clean Codex timeline turn
-      const prev = result[result.length - 1];
       if (prev?.role === 'assistant' && (prev.tools?.length || prev.steps?.some((step) => step.kind === 'compaction'))) {
         const mergedSteps = [...(prev.steps ?? [])];
         if (text.trim()) {
@@ -170,18 +210,17 @@ export function mapPiAgentMessagesToUI(rawMessages: any[]): UIMessage[] {
           prev.text = text;
         }
         // Empty tails (error / aborted with content: []) keep the existing answer text.
-        mergedSteps.push(...turnSteps);
+        mergedSteps.push(...run.steps);
         prev.thinking = [prev.thinking, thinking].filter(Boolean).join('\n\n');
         prev.tools = [...(prev.tools ?? []), ...tools];
         prev.steps = mergedSteps;
-        if (turnPlanSteps && turnPlanSteps.length > 0) {
-          prev.planSteps = turnPlanSteps;
-        }
+        prev.planSteps = run.planSteps;
         if (toolImages.length > 0) {
           prev.images = [...(prev.images ?? []), ...toolImages];
         }
         prev.timestamp = m.timestamp ?? prev.timestamp;
         if (turnDurationMs != null) prev.durationMs = turnDurationMs;
+        prev.truncation = truncationOf(m);
         if (m.stopReason === 'error') {
           prev.isError = true;
           prev.errorMessage = m.errorMessage;
@@ -195,12 +234,13 @@ export function mapPiAgentMessagesToUI(rawMessages: any[]): UIMessage[] {
       } else {
         result.push({
           id: `hist_a_${i}_${m.timestamp ?? i}`,
+          truncation: truncationOf(m),
           role: 'assistant',
           text,
           thinking,
           tools,
-          steps: turnSteps.length > 0 ? turnSteps : undefined,
-          planSteps: turnPlanSteps,
+          steps: run.steps.length > 0 ? run.steps : undefined,
+          planSteps: run.planSteps,
           images: toolImages.length > 0 ? toolImages : undefined,
           timestamp: m.timestamp ?? Date.now(),
           durationMs: turnDurationMs,

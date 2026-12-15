@@ -4,14 +4,17 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const { outputFiles } = await build({
-  entryPoints: [fileURLToPath(new URL('../src/pi-message-map.ts', import.meta.url))],
+  stdin: {
+    contents: "export * from '../src/pi-message-map'; export { ExternalTurnContent } from '../electron/external-turn-content';",
+    resolveDir: fileURLToPath(new URL('.', import.meta.url)),
+  },
   write: false,
   platform: 'node',
   format: 'esm',
   bundle: true,
   packages: 'external',
 });
-const { mapPiAgentMessagesToUI } = await import(
+const { ExternalTurnContent, applyToolPlan, mapPiAgentMessagesToUI, CONTINUE_TEXT } = await import(
   `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`
 );
 
@@ -19,6 +22,35 @@ const user = (text, timestamp) => ({
   role: 'user',
   content: [{ type: 'text', text }],
   timestamp,
+});
+
+test('Pi retains tool selection, skills and provider requests across all models', async () => {
+  const { default: register } = await import('../electron/pi-desk-core-extension.mjs');
+  const handlers = {};
+  register({ on: (key, handler) => { handlers[key] = handler; }, registerTool() {} });
+  assert.equal(handlers.before_provider_request, undefined);
+  assert.equal(handlers.session_start, undefined);
+  for (const provider of ['sigma-local-llama', 'cloud']) {
+    const model = { provider, id: 'qwen3-1.7b', contextWindow: 4096 };
+    const options = { selectedTools: ['read', 'edit'], skills: ['test'], appendSystemPrompt: 'custom' };
+    for (const prompt of ['你是什么模型', '你好', '请读取文件夹内的文件', CONTINUE_TEXT]) {
+      handlers.before_agent_start({ prompt, systemPromptOptions: options }, { model });
+      assert.deepEqual(options, { selectedTools: ['read', 'edit'], skills: ['test'], appendSystemPrompt: 'custom' });
+      assert.equal(Boolean(handlers.tool_call()?.block), prompt === CONTINUE_TEXT);
+      handlers.agent_settled();
+      assert.equal(handlers.tool_call(), undefined);
+    }
+  }
+});
+
+test('history distinguishes truncated text, empty responses and tool calls from normal stops', () => {
+  const turn = (message) => mapPiAgentMessagesToUI([user('测试', 1), message]).at(-1).truncation;
+  assert.equal(turn({ role: 'assistant', content: [{ type: 'text', text: '部分' }], stopReason: 'length' }), 'text');
+  assert.equal(turn({ role: 'assistant', content: [], stopReason: 'length' }), 'empty');
+  assert.equal(turn({ ...assistantAnswer('部分', 2), stopReason: 'length' }), 'tool');
+  assert.equal(turn({ ...assistantTool('t', 2), stopReason: 'length' }), 'tool');
+  assert.equal(turn(assistantAnswer('完成', 2)), undefined);
+  assert.equal(turn({ ...assistantAnswer('取消', 2), stopReason: 'aborted' }), undefined);
 });
 const assistantTool = (id, timestamp) => ({
   role: 'assistant',
@@ -44,6 +76,61 @@ const emptyTail = (stopReason, errorMessage, timestamp) => ({
   model: 'qwen-image-3.0',
   content: [],
   timestamp,
+});
+
+test('replays public Codex commentary, tools and the final reply in their original order', () => {
+  const turn = new ExternalTurnContent();
+  turn.startMessage('opening', 'commentary');
+  assert.equal(turn.appendText('先检查文件。', 'opening').type, 'commentary_delta');
+  assert.equal(turn.completeMessage('opening', '先检查文件。', 'commentary').pendingText, '');
+  turn.addTool({ id: 'a', name: 'bash', args: { command: 'dir' } });
+  turn.appendThinking('内部状态');
+  assert.equal(turn.appendText('已找到文件。', 'phase').type, 'text_delta');
+  assert.equal(turn.completeMessage('phase', '已找到文件。', 'commentary').pendingText, '已找到文件。');
+  turn.addTool({ id: 'b', name: 'edit', args: { path: 'output.txt' } });
+  turn.completeMessage('note', '已经进入检查阶段。', 'commentary');
+  turn.completeMessage('final', '已完成。', 'final_answer');
+  const [, reply] = mapPiAgentMessagesToUI([
+    user('检查并修改文件', 1000),
+    { role: 'assistant', content: turn.toContent(), stopReason: 'stop', timestamp: 4000 },
+  ]);
+  assert.equal(reply.text, '已完成。');
+  assert.deepEqual(reply.steps.map((step) => step.kind), ['commentary', 'tool', 'thought', 'commentary', 'tool', 'commentary']);
+  assert.deepEqual(reply.steps.filter((step) => step.kind === 'commentary').map((step) => step.text),
+    ['先检查文件。', '已找到文件。', '已经进入检查阶段。']);
+});
+
+test('silent Pi tool loops show real plan milestones once and keep existing narration', () => {
+  const plan = (id, title, commentary) => ({
+    id, name: 'update_steps', args: { steps: [{ title, status: 'in_progress' }], commentary },
+  });
+  const live = { steps: [] };
+  applyToolPlan(live, plan('s1', '检查输入'));
+  applyToolPlan(live, plan('duplicate', '检查输入'));
+  assert.deepEqual(live.steps.map((step) => step.text), ['检查输入']);
+
+  const records = [
+    user('生成文件', 1000),
+    ...[
+      [plan('s1', '检查输入')],
+      [{ id: 'read', name: 'bash', args: {} }],
+      [plan('s2', '校验结果', '已定位输入，开始核对输出。')],
+      [plan('s3', '保存结果', '重复提示')],
+    ].map(([tool], i) => ({
+      role: 'assistant',
+      stopReason: 'toolUse',
+      timestamp: 2000 + i,
+      content: [
+        ...(i === 3 ? [{ type: 'text', text: '已核对，准备保存。' }] : []),
+        { type: 'toolCall', id: tool.id, name: tool.name, arguments: tool.args },
+      ],
+    })),
+    { role: 'assistant', timestamp: 4000, content: [{ type: 'text', text: '保存完成。' }] },
+  ];
+  const [, reply] = mapPiAgentMessagesToUI(records);
+  assert.deepEqual(reply.steps.filter((step) => step.kind === 'commentary').map((step) => step.text),
+    ['检查输入', '已定位输入，开始核对输出。', '已核对，准备保存。']);
+  assert.equal(reply.text, '保存完成。');
 });
 
 test('reopening keeps the finished answer when an aborted empty tail follows', () => {
@@ -115,7 +202,8 @@ test('restores compaction inside a tool loop without splitting the reply or chec
     { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '已完成' }], timestamp: 5000 },
   ]);
   assert.deepEqual(messages.map((m) => m.role), ['user', 'assistant']);
-  assert.deepEqual(messages[1].steps.map((step) => step.kind), ['tool', 'compaction', 'tool']);
+  assert.deepEqual(messages[1].steps.map((step) => step.kind), ['commentary', 'tool', 'compaction', 'tool']);
+  assert.equal(messages[1].steps[0].text, plan[0].title);
   assert.deepEqual(messages[1].planSteps, plan);
   assert.equal(messages[1].text, '已完成');
   assert.doesNotMatch(JSON.stringify(messages), /只给模型看的摘要/);

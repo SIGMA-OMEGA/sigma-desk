@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { net } from 'electron';
 import { findProviderConfig, resolveCodexLaunchSpec, resolveGenericAcpLaunchSpec } from './cli-engines';
-import { resolvePiLaunchSpec } from './pi-rpc';
+import { PI_CLI_NOT_FOUND, resolvePiLaunchSpec } from './pi-launch';
 import type { AppStore } from './store';
 
 interface PricingJob {
@@ -103,7 +103,9 @@ export async function askDefaultPricingCli(store: AppStore, dir: string, prompt:
     request = '已从官网读取以下资料。仅使用资料回答，输出符合 JSON Schema 的 JSON。\n' + prompt +
       '\nJSON Schema\n' + schema + '\n官网资料\n' + excerpts;
     if (pi) {
-      spec = resolvePiLaunchSpec(provider.binaryPath || settings.piBinaryPath);
+      const piSpec = resolvePiLaunchSpec(provider.binaryPath || settings.piBinaryPath);
+      if (piSpec.missing) throw new Error(PI_CLI_NOT_FOUND);
+      spec = piSpec;
       args = ['--mode', 'rpc', '--no-session', '--no-tools', '--no-mcp', '--no-skills',
         '--no-extensions', '--no-context-files', '--no-prompt-templates', '--no-approve'];
     } else {

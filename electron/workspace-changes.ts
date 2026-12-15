@@ -183,6 +183,59 @@ function myersDiffLines(a: string[], b: string[]): DiffOp[] {
   return fallback;
 }
 
+function shiftUnifiedDiffLines(diff: string, lineOffset: number): string {
+  if (!diff || lineOffset <= 0) return diff;
+  return diff.replace(/^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@/gm, (_m, o, oc, n, nc) => {
+    const nextOld = Number(o) + lineOffset;
+    const nextNew = Number(n) + lineOffset;
+    return `@@ -${nextOld}${oc ?? ''} +${nextNew}${nc ?? ''} @@`;
+  });
+}
+
+function findSnippetLineOffset(
+  fileContentCache: Map<string, string | null>,
+  cwd: string,
+  relPath: string,
+  snippet: string
+): number {
+  if (!cwd || !snippet) return 0;
+  let content = fileContentCache.get(relPath);
+  if (content === undefined) {
+    try {
+      const full = path.isAbsolute(relPath) ? relPath : path.resolve(cwd, relPath);
+      const stat = fs.statSync(full);
+      if (stat.isFile() && stat.size <= MAX_TEXT_FILE_BYTES) {
+        content = fs.readFileSync(full, 'utf-8').replace(/\r\n/g, '\n');
+      } else {
+        content = null;
+      }
+    } catch {
+      content = null;
+    }
+    fileContentCache.set(relPath, content);
+  }
+  if (!content) return 0;
+  const normalizedSnippet = snippet.replace(/\r\n/g, '\n');
+  let idx = content.indexOf(normalizedSnippet);
+  if (idx < 0) {
+    const firstNonEmpty = normalizedSnippet
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.length >= 6);
+    if (firstNonEmpty) {
+      idx = content.indexOf(firstNonEmpty);
+      if (idx >= 0) {
+        const snippetLines = normalizedSnippet.split('\n');
+        const firstIdx = snippetLines.findIndex((l) => l.trim() === firstNonEmpty);
+        const lineBefore = content.slice(0, idx).split('\n').length - 1;
+        return Math.max(0, lineBefore - Math.max(0, firstIdx));
+      }
+    }
+    return 0;
+  }
+  return content.slice(0, idx).split('\n').length - 1;
+}
+
 export function computeUnifiedDiff(
   relPath: string,
   oldText: string | null,
@@ -729,6 +782,7 @@ function deriveTurnChangesFromSession(threadId: string, sessionFile: string, cwd
 
   const EDIT_TOOL_RE =
     /^(edit|write|edit_file|write_file|create_file|patch|apply_patch|replace|replace_file_content|multi_replace_file_content|str_replace|filechange|file_change|delete_file)$/i;
+  const fileContentCache = new Map<string, string | null>();
 
   for (const turn of turns) {
     const assistantAt = turn.at(-1)?.timestamp;
@@ -844,30 +898,91 @@ function deriveTurnChangesFromSession(threadId: string, sessionFile: string, cwd
             ? args.oldText
             : typeof args.old_string === 'string'
               ? args.old_string
-              : typeof args.Target === 'string'
-                ? args.Target
-                : typeof args.TargetContent === 'string'
-                  ? args.TargetContent
-                  : undefined;
+              : typeof args.old_str === 'string'
+                ? args.old_str
+                : typeof args.Target === 'string'
+                  ? args.Target
+                  : typeof args.TargetContent === 'string'
+                    ? args.TargetContent
+                    : undefined;
         const newText =
           typeof args.newText === 'string'
             ? args.newText
             : typeof args.new_string === 'string'
               ? args.new_string
-              : typeof args.Replacement === 'string'
-                ? args.Replacement
-                : typeof args.ReplacementContent === 'string'
-                  ? args.ReplacementContent
-                  : typeof args.content === 'string'
-                    ? args.content
-                    : typeof args.Content === 'string'
-                      ? args.Content
-                      : undefined;
+              : typeof args.new_str === 'string'
+                ? args.new_str
+                : typeof args.Replacement === 'string'
+                  ? args.Replacement
+                  : typeof args.ReplacementContent === 'string'
+                    ? args.ReplacementContent
+                    : typeof args.content === 'string'
+                      ? args.content
+                      : typeof args.Content === 'string'
+                        ? args.Content
+                        : undefined;
+
+        const editBatch = Array.isArray(args.edits)
+          ? args.edits
+          : Array.isArray(args.Edits)
+            ? args.Edits
+            : Array.isArray(args.ReplacementChunks)
+              ? args.ReplacementChunks
+              : null;
 
         const relPath = normalizeRelPathFromTool(targetPath, cwd) ?? targetPath;
         if (oldText !== undefined && newText !== undefined) {
           const res = computeUnifiedDiff(relPath, oldText, newText);
-          addFileChange(relPath, 'M', res.diff, res.added, res.removed);
+          const offset = findSnippetLineOffset(fileContentCache, cwd, relPath, newText);
+          addFileChange(relPath, 'M', shiftUnifiedDiffLines(res.diff, offset), res.added, res.removed);
+        } else if (editBatch && editBatch.length > 0) {
+          let batchAdded = 0;
+          let batchRemoved = 0;
+          const batchDiffs: string[] = [];
+          for (const item of editBatch) {
+            if (!item || typeof item !== 'object') continue;
+            const itemOld =
+              typeof item.oldText === 'string'
+                ? item.oldText
+                : typeof item.old_string === 'string'
+                  ? item.old_string
+                  : typeof item.old_str === 'string'
+                    ? item.old_str
+                    : typeof item.Target === 'string'
+                      ? item.Target
+                      : typeof item.TargetContent === 'string'
+                        ? item.TargetContent
+                        : undefined;
+            const itemNew =
+              typeof item.newText === 'string'
+                ? item.newText
+                : typeof item.new_string === 'string'
+                  ? item.new_string
+                  : typeof item.new_str === 'string'
+                    ? item.new_str
+                    : typeof item.Replacement === 'string'
+                      ? item.Replacement
+                      : typeof item.ReplacementContent === 'string'
+                        ? item.ReplacementContent
+                        : undefined;
+            if (itemOld !== undefined && itemNew !== undefined) {
+              const res = computeUnifiedDiff(relPath, itemOld, itemNew);
+              batchAdded += res.added;
+              batchRemoved += res.removed;
+              if (res.diff) {
+                const offset = findSnippetLineOffset(fileContentCache, cwd, relPath, itemNew);
+                batchDiffs.push(shiftUnifiedDiffLines(res.diff, offset));
+              }
+            }
+          }
+          if (batchDiffs.length > 0) {
+            addFileChange(relPath, 'M', batchDiffs.join('\n\n'), batchAdded, batchRemoved);
+          } else if (output && (output.includes('@@') || output.includes('+++'))) {
+            const counts = countDiffLines(output);
+            addFileChange(relPath, 'M', output, counts.added, counts.removed);
+          } else {
+            addFileChange(relPath, 'M', `--- a/${relPath}\n+++ b/${relPath}\n(已通过 ${toolName} 修改)`);
+          }
         } else if (isWrite && newText !== undefined) {
           const res = computeUnifiedDiff(relPath, null, newText);
           addFileChange(relPath, 'A', res.diff, res.added, res.removed);

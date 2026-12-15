@@ -68,4 +68,28 @@ test('conversation average is weighted and skips rounds without a valid sample',
   const noSample = settleTelemetry(5000, startTelemetry(4000, end));
   assert.equal(noSample.streamTokPerSec, undefined);
   assert.equal(noSample.avgTokPerSec, 50);
+  assert.equal(noSample.peakTokPerSec, 100);
+  assert.equal(noSample.history.length, 1);
+  assert.equal(noSample.history[0].tokPerSec, 100);
+});
+
+test('tracks peak speed and keeps recent round history with cache hit rate', () => {
+  let run = startTelemetry(1000);
+  run = recordStreamDelta(run, 1500, 10);
+  run = recordStreamDelta(run, 2500, 144);
+  const first = settleTelemetry(2600, run, { cacheHitPct: 82 });
+  assert.equal(first.streamTokPerSec, 60);
+  assert.equal(first.peakTokPerSec, 60);
+  assert.equal(first.history.length, 1);
+  assert.equal(first.history[0].cacheHitPct, 82);
+
+  let run2 = startTelemetry(3000, first);
+  run2 = recordStreamDelta(run2, 3200, 10);
+  run2 = recordStreamDelta(run2, 4200, 288);
+  const second = settleTelemetry(4300, run2, { cacheHitPct: 91 });
+  assert.equal(second.streamTokPerSec, 120);
+  assert.equal(second.peakTokPerSec, 120);
+  assert.equal(second.history.length, 2);
+  assert.equal(second.history[1].tokPerSec, 120);
+  assert.equal(second.history[1].cacheHitPct, 91);
 });

@@ -320,3 +320,35 @@ process.stdin.on('data', (chunk) => {
   assert.equal(live.rateLimits.primary.usedPercent, 15);
   assert.equal(live.rateLimits.secondary.usedPercent, 26);
 });
+
+test('Codex connection testing requires account status and verifies ChatGPT with the service', async (t) => {
+  const dir = createTempCodexHome(t);
+  const fake = join(dir, 'codex-auth.mjs');
+  const store = makeFakeStore({ codexBinaryPath: fake });
+  const manager = new CodexRpcManager(store, () => {}, () => {});
+
+  async function check(account, failure) {
+    writeFileSync(fake, `
+      import readline from 'node:readline';
+      for await (const line of readline.createInterface({input: process.stdin})) {
+        const {id, method} = JSON.parse(line);
+        let response;
+        if (method === 'initialize') response = {result: {userAgent: 'codex-test'}};
+        if (method === 'account/read') response = {result: {account: ${JSON.stringify(account)}, requiresOpenaiAuth: true}};
+        if (method === 'account/rateLimits/read') response = ${JSON.stringify(failure
+          ? {error: {message: 'HTTP 401 Unauthorized'}} : {result: {rateLimits: {}}})};
+        if (response) console.log(JSON.stringify({id, ...response}));
+      }
+    `);
+    return manager.testConnection();
+  }
+
+  const signedOut = await check(null);
+  assert.equal(signedOut.ok, false);
+  assert.match(signedOut.error, /尚未登录/);
+  const rejected = await check({type: 'chatgpt'}, true);
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /重新登录/);
+  assert.match((await check({type: 'chatgpt'})).detail, /服务已通过验证/);
+  assert.match((await check({type: 'apiKey'})).detail, /请求时验证/);
+});

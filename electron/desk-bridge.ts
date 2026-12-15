@@ -285,6 +285,11 @@ export class DeskBridgeServer {
         const ctx: BridgeRequestContext =
           body._ctx && typeof body._ctx === 'object' ? body._ctx : {};
 
+        if (pathname === '/api/compaction/policy') {
+          sendJson(res, 200, { ok: true, enhancedCompaction: this.store.getSettings().enhancedCompaction === true });
+          return;
+        }
+
         if (pathname === '/api/browser/tool') {
           const threadId = browserThreadId ?? ctx.threadId;
           const thread = typeof threadId === 'string' ? this.store.getThread(threadId) : undefined;

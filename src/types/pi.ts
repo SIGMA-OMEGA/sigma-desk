@@ -104,6 +104,7 @@ export interface CliEngineInfo {
   args: string[];
   builtIn: boolean;
   error?: string;
+  detectionFailed?: boolean;
 }
 
 export interface CatalogLocalDetection {
@@ -230,8 +231,12 @@ export interface AppearanceThemePalette {
   accent: string;
 }
 
+export type TelemetryDisplayMode = 'compact' | 'bar';
+
 export interface AppearanceSettings {
   conversationSteps?: 'default' | 'verbose';
+  telemetryEnabled?: boolean;
+  telemetryMode?: TelemetryDisplayMode;
   theme?: 'system' | 'light' | 'dark';
   contrast?: 'default' | 'strong';
   font?: 'system' | 'inter' | 'serif' | 'mono';
@@ -244,6 +249,8 @@ export interface AppearanceSettings {
 
 export interface AppSettings {
   piBinaryPath: string;
+  autoDiscoverLocalModels?: boolean;
+  localModelPorts?: number[];
   codexBinaryPath?: string;
   agyBinaryPath?: string;
   defaultEngine?: AgentEngine;
@@ -262,6 +269,7 @@ export interface AppSettings {
   sendMessageShortcut?: SendMessageShortcut;
   appendSystemPrompt: string;
   autoCompaction: boolean;
+  enhancedCompaction?: boolean;
   autoRetry: boolean;
   agentTeamEnabled: boolean;
   agentTeamAllowDynamicModels: boolean;
@@ -321,6 +329,7 @@ export interface PiInstallInfo {
 
 export interface PiModel {
   id: string;
+  baseUrl?: string;
   name?: string;
   provider: string;
   contextWindow?: number;
@@ -475,6 +484,7 @@ export interface ToolActivity {
   status: 'running' | 'done' | 'error';
   output?: string;
   durationMs?: number;
+  images?: Array<{ data: string; mimeType: string; filePath?: string; name?: string }>;
 }
 
 export interface PlanChecklistItem {
@@ -486,6 +496,7 @@ export interface AssistantStep {
   kind: 'thought' | 'commentary' | 'tool' | 'compaction';
   id: string;
   text?: string;
+  isStreaming?: boolean;
   toolId?: string;
 }
 
@@ -497,6 +508,7 @@ export interface MediaSendOverride {
 }
 
 export interface UIMessage {
+  truncation?: 'text' | 'tool' | 'empty';
   id: string;
   role: 'user' | 'assistant' | 'bash' | 'system' | 'compaction';
   text: string;
@@ -561,6 +573,13 @@ interface ImageFileSource {
   name?: string;
 }
 
+export interface TelemetrySamplePoint {
+  tokPerSec: number;
+  cacheHitPct?: number;
+  ttftMs?: number;
+  replyDurationMs?: number;
+}
+
 export interface ThreadTelemetry {
   requestStartedAt?: number;
   firstTokenAt?: number;
@@ -576,6 +595,8 @@ export interface ThreadTelemetry {
   totalSampleChars?: number;
   totalSampleMs?: number;
   avgTokPerSec?: number;
+  peakTokPerSec?: number;
+  history?: TelemetrySamplePoint[];
 }
 
 export interface ThreadRuntimeData {
@@ -609,7 +630,32 @@ declare global {
       windowClose: () => Promise<void>;
       windowIsMaximized: () => Promise<boolean>;
       getAppVersion?: () => Promise<string>;
+      getDiagnosticsReport: () => Promise<{ text: string; count: number; persisted: boolean } | null>;
+      exportDiagnosticsReport: () => Promise<boolean>;
+      openDiagnosticsFeedback: () => Promise<boolean>;
       checkForUpdates: () => Promise<void>;
+      getUpdateVersion: () => Promise<string | null>;
+      onUpdateVersion: (cb: (version: string | null) => void) => () => void;
+      discoverLocalModels: (manual?: boolean) => Promise<{ found: number; added: number; error?: string }>;
+      discoverLanModels: () => Promise<{
+        services: Array<{
+          host: string;
+          port: number;
+          serviceName: string;
+          baseUrl: string;
+          requiresAuth: boolean;
+          models: Array<{
+            id: string;
+            name: string;
+            input?: ('text' | 'image')[];
+            reasoning?: boolean;
+            contextWindow?: number;
+            maxTokens?: number;
+          }>;
+        }>;
+        scannedHosts: number;
+        subnets: string[];
+      }>;
       onWindowMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
 
       getStore: () => Promise<AppStoreData>;
@@ -668,9 +714,23 @@ declare global {
       updateProject: (id: string, patch: Partial<Omit<ProjectItem, 'gitEnabled'>>) => Promise<ProjectItem | null>;
       setProjectGitEnabled: (id: string, enabled: boolean) => Promise<ProjectItem | null>;
       createProjectSubfolder: (id: string) => Promise<ProjectItem | null>;
+      checkProjectsExistence: () => Promise<Record<string, boolean>>;
       removeProject: (id: string) => Promise<boolean>;
       openInExplorer: (targetPath: string) => Promise<boolean>;
       showInFolder: (targetPath: string) => Promise<boolean>;
+      openWithDialog: (targetPath: string) => Promise<boolean>;
+      saveFileAs: (targetPath: string) => Promise<{
+        ok: boolean;
+        cancelled?: boolean;
+        savedPath?: string;
+        error?: string;
+      }>;
+      copyFileContent: (targetPath: string) => Promise<{
+        ok: boolean;
+        kind?: 'text' | 'image' | 'file' | 'path';
+        error?: string;
+      }>;
+      checkFilesExist: (paths: string[]) => Promise<Record<string, boolean>>;
       showImageInFolder: (source: ImageFileSource) => Promise<boolean>;
       startImageDrag: (source: ImageFileSource) => void;
       downloadImageUrl: (url: string) => Promise<void>;
@@ -761,6 +821,7 @@ declare global {
         agentName?: string;
         version?: string;
         modelsCount?: number;
+        detail?: string;
         error?: string;
       }>;
 
@@ -891,8 +952,9 @@ declare global {
 
       listWorkspaceFiles: (rootPath: string) => Promise<WorkspaceNode[]>;
       readWorkspaceFile: (
-        filePath: string
-      ) => Promise<{ content: string; truncated: boolean; size: number }>;
+        filePath: string,
+        projectPath?: string
+      ) => Promise<{ content: string; truncated: boolean; size: number; resolvedPath?: string }>;
       getGitStatus: (
         projectId: string
       ) => Promise<{ isGitRepo: boolean; branch: string; files: GitChangedFile[] }>;

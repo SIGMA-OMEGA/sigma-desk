@@ -8,7 +8,18 @@ const api = {
   windowClose: () => ipcRenderer.invoke('window:close'),
   windowIsMaximized: () => ipcRenderer.invoke('window:is-maximized'),
   checkForUpdates: () => ipcRenderer.invoke('app:check-for-updates'),
+  getUpdateVersion: () => ipcRenderer.invoke('app:update-version'),
+  onUpdateVersion: (cb: (version: string | null) => void) => {
+    const listener = (_: Electron.IpcRendererEvent, version: string | null) => cb(version);
+    ipcRenderer.on('app:update-version', listener);
+    return () => ipcRenderer.removeListener('app:update-version', listener);
+  },
+  discoverLocalModels: (manual = false) => ipcRenderer.invoke('pi:discover-local-models', manual),
+  discoverLanModels: () => ipcRenderer.invoke('pi:discover-lan-models'),
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),
+  getDiagnosticsReport: () => ipcRenderer.invoke('diagnostics:report'),
+  exportDiagnosticsReport: () => ipcRenderer.invoke('diagnostics:export'),
+  openDiagnosticsFeedback: () => ipcRenderer.invoke('diagnostics:feedback'),
   onWindowMaximizedChange: (cb: (maximized: boolean) => void) => {
     const listener = (_: unknown, maximized: boolean) => cb(maximized);
     ipcRenderer.on('window:maximized-changed', listener);
@@ -48,9 +59,14 @@ const api = {
   setProjectGitEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke('project:set-git-enabled', { id, enabled }),
   createProjectSubfolder: (id: string) =>
     ipcRenderer.invoke('project:create-subfolder', { id }),
+  checkProjectsExistence: () => ipcRenderer.invoke('project:check-existence'),
   removeProject: (id: string) => ipcRenderer.invoke('project:remove', { id }),
   openInExplorer: (targetPath: string) => ipcRenderer.invoke('shell:open-path', targetPath),
   showInFolder: (targetPath: string) => ipcRenderer.invoke('shell:show-in-folder', targetPath),
+  openWithDialog: (targetPath: string) => ipcRenderer.invoke('shell:open-with-dialog', targetPath),
+  saveFileAs: (targetPath: string) => ipcRenderer.invoke('shell:save-file-as', targetPath),
+  copyFileContent: (targetPath: string) => ipcRenderer.invoke('shell:copy-file-content', targetPath),
+  checkFilesExist: (paths: string[]) => ipcRenderer.invoke('shell:check-files-exist', paths),
   readLocalImage: (rawPath: string) => ipcRenderer.invoke('media:read-local-image', rawPath),
   showImageInFolder: (source: unknown) => ipcRenderer.invoke('media:show-image-in-folder', source),
   startImageDrag: (source: unknown) => ipcRenderer.send('media:drag-image', source),
@@ -242,7 +258,8 @@ const api = {
 
   // Workspace FS & Git
   listWorkspaceFiles: (rootPath: string) => ipcRenderer.invoke('workspace:tree', { rootPath }),
-  readWorkspaceFile: (filePath: string) => ipcRenderer.invoke('workspace:read-file', { filePath }),
+  readWorkspaceFile: (filePath: string, projectPath?: string) =>
+    ipcRenderer.invoke('workspace:read-file', { filePath, projectPath }),
   getGitStatus: (projectId: string) => ipcRenderer.invoke('workspace:git-status', { projectId }),
   getGitDiff: (projectId: string, filePath?: string) =>
     ipcRenderer.invoke('workspace:git-diff', { projectId, filePath }),

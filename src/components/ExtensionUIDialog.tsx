@@ -35,6 +35,36 @@ function getOptionButtonVariant(label: string): string {
   return 'btn';
 }
 
+const RECOMMENDED_PREFIX_RE = /^[（(【\[]\s*(?:推荐|recommended)\s*[）)】\]]\s*/i;
+const RECOMMENDED_SUFFIX_RE = /\s*[（(【\[]\s*(?:推荐|recommended)\s*[）)】\]]$/i;
+const QUESTION_NUMBER_PREFIX_RE =
+  /^\s*(?:第\s*\d+\s*题[：:、.\s]*|[（(]\s*\d+\s*[)）]\s*|\d+\s*[)）]\s*|\d+\s*、\s*|\d+[.．]\s+)/;
+
+function formatQuestionHeadingText(raw: string): string {
+  const cleaned = raw.trim().replace(QUESTION_NUMBER_PREFIX_RE, '').trim();
+  return cleaned || raw.trim();
+}
+
+function formatQuestionOptionDisplay(option: { label: string; recommended?: boolean }): {
+  isRecommended: boolean;
+  displayLabel: string;
+} {
+  const raw = option.label.trim();
+  const hasMarker = RECOMMENDED_PREFIX_RE.test(raw) || RECOMMENDED_SUFFIX_RE.test(raw);
+  const isRecommended = Boolean(option.recommended || hasMarker);
+  if (!isRecommended) {
+    return { isRecommended: false, displayLabel: raw };
+  }
+  const cleaned = raw
+    .replace(RECOMMENDED_PREFIX_RE, '')
+    .replace(RECOMMENDED_SUFFIX_RE, '')
+    .trim();
+  return {
+    isRecommended: true,
+    displayLabel: cleaned || raw,
+  };
+}
+
 function UserQuestionCard({ request, onRespond, questionVoice }: ExtensionUIDialogProps) {
   const questions = request.questions ?? [];
   const [step, setStep] = useState(0);
@@ -129,7 +159,14 @@ function UserQuestionCard({ request, onRespond, questionVoice }: ExtensionUIDial
       </header>
       <div className="agent-question-body" key={question.id}>
         <div className="agent-question-prompt">
-          <h3 id={headingId}>{question.question}</h3>
+          <h3 id={headingId}>
+            {questions.length > 1 && (
+              <span className="agent-question-num" aria-hidden="true">
+                {step + 1}.
+              </span>
+            )}
+            {formatQuestionHeadingText(question.question)}
+          </h3>
           {question.options.some((option) => option.description) && (
             <button
               className="agent-question-details"
@@ -141,21 +178,28 @@ function UserQuestionCard({ request, onRespond, questionVoice }: ExtensionUIDial
             </button>
           )}
         </div>
-        {question.options.map((option, index) => (
-          <button
-            className="agent-question-option"
-            type="button"
-            key={index}
-            disabled={answerLocked}
-            aria-pressed={answers.get(question.id) === option.label}
-            aria-keyshortcuts={index < 9 ? String(index + 1) : undefined}
-            title={showDetails ? undefined : option.description}
-            onClick={(event) => { if (event.detail <= 1) answer(option.label, true); }}
-          >
-            {index < 9 && <kbd aria-hidden="true">{index + 1}</kbd>}
-            <span>{option.label}{showDetails && option.description && <small>{option.description}</small>}</span>
-          </button>
-        ))}
+        {question.options.map((option, index) => {
+          const { isRecommended, displayLabel } = formatQuestionOptionDisplay(option);
+          return (
+            <button
+              className={`agent-question-option${isRecommended ? ' is-recommended' : ''}`}
+              type="button"
+              key={index}
+              disabled={answerLocked}
+              aria-pressed={answers.get(question.id) === option.label}
+              aria-keyshortcuts={index < 9 ? String(index + 1) : undefined}
+              title={showDetails ? undefined : option.description}
+              onClick={(event) => { if (event.detail <= 1) answer(option.label, true); }}
+            >
+              {index < 9 && <kbd aria-hidden="true">{index + 1}</kbd>}
+              <span>
+                {displayLabel}
+                {isRecommended && <span className="agent-question-rec">（推荐）</span>}
+                {showDetails && option.description && <small>{option.description}</small>}
+              </span>
+            </button>
+          );
+        })}
       </div>
       <div className="agent-question-footer">
         {question.allowCustom && (

@@ -89,7 +89,9 @@ export const ApprovalModePicker: React.FC<ApprovalModePickerProps> = ({
           className={`composer-pill-btn ${current.danger ? 'approval-danger-text' : ''}`}
           disabled={disabled}
           onClick={() => setOpen((v) => !v)}
-          title="切换 Pi 操作批准模式"
+          title={`切换 Pi 操作批准模式（当前：${current.label}）`}
+          aria-label={`批准模式：${current.label}`}
+          aria-expanded={open}
         >
           {renderIcon(current.value, 15)}
           <span>{current.label}</span>

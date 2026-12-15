@@ -1,3 +1,4 @@
+import { encodeBlobToWav16kBase64 } from '../voice-encoding';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
@@ -23,12 +24,26 @@ import {
   VolumeX,
   Loader2,
   BookMarked,
+  BookOpen,
   Scale,
   MessageCircle,
+  MessageSquare,
+  AtSign,
+  Globe,
+  Minimize2,
+  FileSearch,
+  Terminal,
+  Timer,
+  Clock,
+  ListChecks,
+  Network,
+  Lightbulb,
+  Zap,
 } from 'lucide-react';
 import { ExtensionUIDialog } from './ExtensionUIDialog';
 import { useVoiceModelInstall } from './useVoiceModelInstall';
-import { BrowserTargetPicker } from './BrowserTargetPicker';
+import { BrowserTargetPanel, useBrowserTargetState } from './BrowserTargetPicker';
+import { BUILTIN_SLASH_ACTIONS, type BuiltinSlashIcon } from '../slash-actions';
 import type { BrowserTabInfo } from '../../electron/browser-protocol';
 import { ApprovalModePicker } from './ApprovalModePicker';
 import { ImageLightbox } from './ImageLightbox';
@@ -36,8 +51,15 @@ import { useImageContextMenu } from './ImageContextMenu';
 import { dragImage } from '../image-actions';
 import { CliProviderIcon } from './CliProviderIcons';
 import { PluginBrandIcon } from './PluginBrandIcons';
+import {
+  SessionTelemetryBar,
+  SessionTelemetryPopover,
+  SessionTelemetryTrigger,
+  computeSessionTelemetryMetrics,
+} from './SessionTelemetryWidget';
 import { STANDALONE_CONVERSATIONS_PROJECT_ID } from '../types/pi';
 import { inferAspectRatioFromPrompt } from '../../electron/media-provider';
+import { formatDiffCommentBadge, type DiffReviewComment } from '../diff-comments';
 import type {
   AgentEngine,
   AttachmentItem,
@@ -45,6 +67,7 @@ import type {
   ExtensionUIDialogRequest,
   InstalledPlugin,
   ManagedRule,
+  ManagedSkill,
   MediaModelConfig,
   MediaModelKind,
   MediaSendOverride,
@@ -55,6 +78,8 @@ import type {
   ProjectItem,
   QueuedMessageMode,
   SendMessageShortcut,
+  TelemetryDisplayMode,
+  ThreadItem,
   ThreadTelemetry,
   VoiceSettings,
   VoiceSttEngine,
@@ -94,18 +119,23 @@ interface ComposerProps {
   sendMessageShortcut?: SendMessageShortcut;
   stats: PiSessionStats | null;
   telemetry?: ThreadTelemetry;
+  telemetryEnabled?: boolean;
+  telemetryMode?: TelemetryDisplayMode;
   turnCount?: number;
   commands: PiSlashCommand[];
   codeReviewEnabled: boolean;
   onOpenCodeReview: (instructions: string) => void;
   rules?: ManagedRule[];
+  managedSkills?: ManagedSkill[];
   plugins?: InstalledPlugin[];
+  allThreads?: ThreadItem[];
   mediaModels?: MediaModelConfig[];
   defaultImageModelId?: string;
   defaultVideoModelId?: string;
   activeProjectId?: string | null;
   onOpenRules?: () => void;
   onOpenMediaModels?: (kind: MediaModelKind) => void;
+  onOpenSideChat?: () => void;
   queuedSteering: string[];
   queuedFollowUp: string[];
   pendingDialog: ExtensionUIDialogRequest | null;
@@ -113,6 +143,9 @@ interface ComposerProps {
   focusSignal?: number;
   attachments: AttachmentItem[];
   setAttachments: React.Dispatch<React.SetStateAction<AttachmentItem[]>>;
+  diffComments?: DiffReviewComment[];
+  onRemoveDiffComment?: (commentId: string) => void;
+  onClearDiffComments?: () => void;
   onDraftChange: (text: string) => void;
   onSend: (
     text: string,
@@ -138,19 +171,6 @@ const THINKING_LABELS: Record<string, string> = {
   xhigh: '极高',
   max: '最高',
 };
-
-function formatSeconds1(ms?: number): string {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return '—';
-  return ms < 100 ? '<0.1s' : `${(ms / 1000).toFixed(1)}s`;
-}
-
-function formatCompactTok(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return '0';
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 100_000) return `${Math.round(n / 1000)}K`;
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
-  return String(Math.round(n));
-}
 
 function formatProviderHeading(
   provider: string,
@@ -226,18 +246,23 @@ export const Composer: React.FC<ComposerProps> = ({
   sendMessageShortcut = 'enter',
   stats,
   telemetry,
+  telemetryEnabled = true,
+  telemetryMode = 'bar',
   turnCount = 0,
   commands,
   codeReviewEnabled,
   onOpenCodeReview,
   rules = [],
+  managedSkills = [],
   plugins = [],
+  allThreads = [],
   mediaModels = [],
   defaultImageModelId,
   defaultVideoModelId,
   activeProjectId = null,
   onOpenRules,
   onOpenMediaModels,
+  onOpenSideChat,
   queuedSteering,
   queuedFollowUp,
   pendingDialog,
@@ -245,6 +270,9 @@ export const Composer: React.FC<ComposerProps> = ({
   focusSignal = 0,
   attachments,
   setAttachments,
+  diffComments = [],
+  onRemoveDiffComment,
+  onClearDiffComments,
   onDraftChange,
   onSend,
   onAbort,
@@ -258,8 +286,16 @@ export const Composer: React.FC<ComposerProps> = ({
   const openImageMenu = useImageContextMenu();
   const [previewImgIndex, setPreviewImgIndex] = useState<number | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
-  const [openMenu, setOpenMenu] = useState<'model' | 'context' | 'project' | 'voice' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'model' | 'context' | 'project' | 'voice' | 'telemetry' | 'add-context' | null>(null);
+  const [addContextView, setAddContextView] = useState<'root' | 'browser'>('root');
   const [modelMenuView, setModelMenuView] = useState<'root' | 'providers' | 'models' | 'reasoning'>('root');
+  const canPickBrowser = Boolean(threadId || onDraftBrowserTarget);
+  const browserTarget = useBrowserTargetState({
+    threadId,
+    draftTarget: draftBrowserTarget,
+    onDraftTarget: onDraftBrowserTarget,
+    polling: canPickBrowser && openMenu === 'add-context' && addContextView === 'browser',
+  });
 
   // Voice live-streaming (Local Paraformer), chunked API STT & TTS voice conversation state
   const [voiceStatus, setVoiceStatus] = useState<'idle' | 'recording' | 'transcribing'>('idle');
@@ -604,77 +640,6 @@ export const Composer: React.FC<ComposerProps> = ({
       stopTtsPlayback();
     };
   }, []);
-
-  // Encode any recorded WebM/Opus Blob into standard 16kHz Mono PCM WAV (universally accepted by Gemini / Qwen-Omni / GPT-4o-Audio / Whisper!)
-  const encodeBlobToWav16kBase64 = async (blob: Blob): Promise<{ base64: string; mimeType: string }> => {
-    try {
-      const arrayBuf = await blob.arrayBuffer();
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      const decodeCtx = new AudioCtx();
-      let decoded: AudioBuffer;
-      try {
-        decoded = await decodeCtx.decodeAudioData(arrayBuf.slice(0));
-      } finally {
-        void decodeCtx.close().catch(() => {});
-      }
-
-      const targetRate = 16000;
-      const length = Math.max(1, Math.ceil(decoded.duration * targetRate));
-      const offline = new OfflineAudioContext(1, length, targetRate);
-      const src = offline.createBufferSource();
-      src.buffer = decoded;
-      src.connect(offline.destination);
-      src.start(0);
-      const rendered = await offline.startRendering();
-      const samples = rendered.getChannelData(0);
-
-      const wavBuf = new ArrayBuffer(44 + samples.length * 2);
-      const view = new DataView(wavBuf);
-      const writeStr = (offset: number, str: string) => {
-        for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
-      };
-      writeStr(0, 'RIFF');
-      view.setUint32(4, 36 + samples.length * 2, true);
-      writeStr(8, 'WAVE');
-      writeStr(12, 'fmt ');
-      view.setUint32(16, 16, true);
-      view.setUint16(20, 1, true); // PCM
-      view.setUint16(22, 1, true); // mono
-      view.setUint32(24, targetRate, true);
-      view.setUint32(28, targetRate * 2, true);
-      view.setUint16(32, 2, true);
-      view.setUint16(34, 16, true);
-      writeStr(36, 'data');
-      view.setUint32(40, samples.length * 2, true);
-
-      let offset = 44;
-      for (let i = 0; i < samples.length; i++) {
-        const s = Math.max(-1, Math.min(1, samples[i]));
-        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-        offset += 2;
-      }
-
-      const bytes = new Uint8Array(wavBuf);
-      let binary = '';
-      const chunk = 0x8000;
-      for (let i = 0; i < bytes.length; i += chunk) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-      }
-      return { base64: btoa(binary), mimeType: 'audio/wav' };
-    } catch {
-      // Fallback: send original recorded blob
-      const rawBase64: string = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const s = String(reader.result || '');
-          resolve(s.includes(',') ? s.split(',')[1] : s);
-        };
-        reader.onerror = () => reject(new Error('读取录音数据失败'));
-        reader.readAsDataURL(blob);
-      });
-      return { base64: rawBase64, mimeType: blob.type || 'audio/webm' };
-    }
-  };
 
   const transcribeChunkAndAppend = (
     chunks: Blob[],
@@ -1143,18 +1108,130 @@ export const Composer: React.FC<ComposerProps> = ({
     };
   }, []);
 
-  // Slash command completion
-  const slashSuggestions = useMemo(() => {
+  // Slash command completion (Antigravity-style built-in actions + enabled skills)
+  const [slashDismissedFor, setSlashDismissedFor] = useState<string | null>(null);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
+
+  interface SlashDisplayItem {
+    key: string;
+    name: string;
+    insertName: string;
+    description?: string;
+    sourceLabel?: string;
+    builtinIcon?: BuiltinSlashIcon;
+    isSkill?: boolean;
+  }
+
+  const slashSuggestions = useMemo<SlashDisplayItem[]>(() => {
     if (!draftText.startsWith('/') || draftText.includes('\n')) return [];
+    if (slashDismissedFor === draftText) return [];
     const query = draftText.slice(1).toLowerCase();
     if (query.includes(' ')) return [];
-    const builtIn: PiSlashCommand[] = [
-      { name: 'compact', description: '压缩当前对话上下文，释放 Token 空间', source: 'prompt' },
-    ];
-    if (codeReviewEnabled) builtIn.unshift({ name: 'review', description: '选择 Git 变更范围并发起 AI 代码审查', source: 'prompt' });
-    const all = [...builtIn, ...commands.filter((command) => command.name !== 'review')];
-    return all.filter((c) => c.name.toLowerCase().includes(query)).slice(0, 8);
-  }, [draftText, commands, codeReviewEnabled]);
+
+    const items: SlashDisplayItem[] = [];
+    const seenNames = new Set<string>();
+
+    for (const def of BUILTIN_SLASH_ACTIONS) {
+      if (def.gitOnly && !codeReviewEnabled) continue;
+      seenNames.add(def.name);
+      items.push({
+        key: `builtin-${def.name}`,
+        name: def.name,
+        insertName: def.name,
+        description: def.description,
+        builtinIcon: def.name,
+      });
+    }
+
+    const activeProject = projects.find((p) => p.id === activeProjectId);
+    const enabledManagedSkills = managedSkills.filter((s) => {
+      const override = activeProject?.skillOverrides?.[s.id];
+      const effectiveEnabled = typeof override === 'boolean' ? override : s.enabled;
+      if (!effectiveEnabled) return false;
+      if (
+        s.cliScope === 'specific' &&
+        s.targetEngines &&
+        s.targetEngines.length > 0 &&
+        !s.targetEngines.includes(engine)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    for (const skill of enabledManagedSkills) {
+      const slug = skill.name.trim();
+      if (!slug) continue;
+      const lowerKey = `skill:${slug.toLowerCase()}`;
+      if (seenNames.has(lowerKey) || seenNames.has(slug.toLowerCase())) continue;
+      seenNames.add(lowerKey);
+      seenNames.add(slug.toLowerCase());
+      const sourceLabel = skill.category?.trim()
+        ? skill.category.trim()
+        : skill.origin === 'linked'
+          ? '外部技能'
+          : '我的技能';
+      items.push({
+        key: `managed-skill-${skill.id}`,
+        name: slug,
+        insertName: `skill:${slug}`,
+        description: skill.description || undefined,
+        sourceLabel,
+        isSkill: true,
+      });
+    }
+
+    for (const cmd of commands) {
+      const rawName = cmd.name.trim();
+      const shortName = rawName.startsWith('skill:') ? rawName.slice('skill:'.length) : rawName;
+      if (!shortName) continue;
+      if (seenNames.has(rawName.toLowerCase()) || seenNames.has(shortName.toLowerCase())) continue;
+      seenNames.add(rawName.toLowerCase());
+      seenNames.add(shortName.toLowerCase());
+      const isSkill = cmd.source === 'skill' || rawName.startsWith('skill:');
+      items.push({
+        key: `rpc-${cmd.source}-${rawName}`,
+        name: shortName,
+        insertName: rawName,
+        description: cmd.description,
+        sourceLabel: isSkill ? '技能' : cmd.source === 'extension' ? '扩展' : '命令',
+        isSkill,
+      });
+    }
+
+    return items
+      .filter((item) => {
+        if (!query) return true;
+        return (
+          item.name.toLowerCase().includes(query) ||
+          item.insertName.toLowerCase().includes(query) ||
+          (item.description ?? '').toLowerCase().includes(query) ||
+          (item.sourceLabel ?? '').toLowerCase().includes(query)
+        );
+      })
+      .slice(0, 40);
+  }, [draftText, slashDismissedFor, commands, managedSkills, projects, activeProjectId, engine, codeReviewEnabled]);
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [draftText]);
+
+  const applySlashCommand = (item: SlashDisplayItem) => {
+    setSlashDismissedFor(null);
+    if (item.name === 'review') {
+      onDraftChange('');
+      onOpenCodeReview('');
+    } else if (item.name === 'compact') {
+      onDraftChange('');
+      onCompact();
+    } else if (item.name === 'btw') {
+      onDraftChange('');
+      onOpenSideChat?.();
+    } else {
+      onDraftChange(`/${item.insertName} `);
+      textareaRef.current?.focus();
+    }
+  };
 
   // Antigravity-style `@` Mention Popup (Media @image/@video, Rules & Installed Plugins)
   const [atDismissedFor, setAtDismissedFor] = useState<string | null>(null);
@@ -1255,6 +1332,8 @@ export const Composer: React.FC<ComposerProps> = ({
         insert: string;
       }
     | { kind: 'browse-rules'; id: string; title: string; subtitle: string }
+    | { kind: 'browse-threads'; id: string; title: string; subtitle: string }
+    | { kind: 'thread'; id: string; threadId: string; title: string; subtitle: string; badge?: string; insert: string }
     | { kind: 'rule'; id: string; title: string; subtitle: string; badge: string; insert: string }
     | {
         kind: 'plugin';
@@ -1347,30 +1426,76 @@ export const Composer: React.FC<ComposerProps> = ({
       (r) => r.scope === 'global' || !activeProjectId || r.projectId === activeProjectId
     );
 
-    if (!q || 'rules 规则 browse'.includes(q) || q.startsWith('rule')) {
+    const isThreadQuery = q.startsWith('会话:') || q.startsWith('session:') || q.startsWith('thread:');
+    const threadNeedle = isThreadQuery ? q.slice(q.indexOf(':') + 1).trim() : q;
+    const candidateThreads = allThreads
+      .filter((t) => !t.archived && t.id !== threadId && t.title.trim())
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+    if (!isThreadQuery && (!q || 'rules 规则 browse'.includes(q) || q.startsWith('rule'))) {
       list.push({
         kind: 'browse-rules',
         id: '__browse_rules__',
-        title: 'Rules（规则）',
+        title: '规则',
         subtitle:
           visibleRules.length > 0
-            ? `管理或新建全局与项目规则（当前 ${visibleRules.length} 条）`
+            ? `浏览与管理全局及项目规则（当前 ${visibleRules.length} 条）`
             : '新建常驻行为规范、回复风格与项目约束',
       });
     }
 
-    for (const r of visibleRules) {
-      const hay = `${r.name} ${r.description} rule 规则`.toLowerCase();
-      if (!q || hay.includes(q)) {
-        const slug = r.name.replace(/\s+/g, '-');
+    if (!isThreadQuery && (!q || '会话 搜索会话 chat thread session browse'.includes(q) || q.startsWith('会话'))) {
+      list.push({
+        kind: 'browse-threads',
+        id: '__browse_threads__',
+        title: '会话',
+        subtitle:
+          candidateThreads.length > 0
+            ? `搜索并引用历史会话上下文（共 ${candidateThreads.length} 条）`
+            : '暂无可引用的历史会话',
+      });
+    }
+
+    if (isThreadQuery || (q && !q.startsWith('image') && !q.startsWith('video') && !q.startsWith('rule'))) {
+      const matchedThreads = candidateThreads
+        .filter((t) => {
+          if (!threadNeedle) return true;
+          const projName = projects.find((p) => p.id === t.projectId)?.name ?? '';
+          return (
+            t.title.toLowerCase().includes(threadNeedle) ||
+            projName.toLowerCase().includes(threadNeedle)
+          );
+        })
+        .slice(0, isThreadQuery ? 12 : 4);
+      for (const t of matchedThreads) {
+        const projName = projects.find((p) => p.id === t.projectId)?.name;
+        const slug = t.title.trim().replace(/\s+/g, '-');
         list.push({
-          kind: 'rule',
-          id: `rule:${r.id}`,
-          title: r.name,
-          subtitle: r.description || r.content.replace(/\s+/g, ' ').slice(0, 64),
-          badge: r.scope === 'global' ? '全局' : '项目',
-          insert: `@rule:${slug} `,
+          kind: 'thread',
+          id: `thread:${t.id}`,
+          threadId: t.id,
+          title: t.title,
+          badge: projName || '独立对话',
+          subtitle: '引用该历史会话记录作为上下文',
+          insert: `@会话:${slug} `,
         });
+      }
+    }
+
+    if (!isThreadQuery) {
+      for (const r of visibleRules) {
+        const hay = `${r.name} ${r.description} rule 规则`.toLowerCase();
+        if (!q || hay.includes(q)) {
+          const slug = r.name.replace(/\s+/g, '-');
+          list.push({
+            kind: 'rule',
+            id: `rule:${r.id}`,
+            title: r.name,
+            subtitle: r.description || r.content.replace(/\s+/g, ' ').slice(0, 64),
+            badge: r.scope === 'global' ? '全局' : '项目',
+            insert: `@rule:${slug} `,
+          });
+        }
       }
     }
 
@@ -1417,6 +1542,18 @@ export const Composer: React.FC<ComposerProps> = ({
       onOpenRules?.();
       return;
     }
+    if (item.kind === 'browse-threads') {
+      setAtDismissedFor(null);
+      const next = `${prefix}@会话:`;
+      onDraftChange(next);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(next.length, next.length);
+      });
+      return;
+    }
     if (item.kind === 'media') {
       if (item.modelConfigId) {
         if (item.mediaKind === 'video') setSelectedVideoModelId(item.modelConfigId);
@@ -1442,7 +1579,53 @@ export const Composer: React.FC<ComposerProps> = ({
     const picked = await window.piDesktop?.pickAttachmentFiles();
     if (picked && picked.length > 0) {
       setAttachments((prev) => [...prev, ...picked]);
+      textareaRef.current?.focus();
     }
+  };
+
+  const handlePickFolder = async () => {
+    const picked = await window.piDesktop?.pickProjectFolder?.();
+    if (!picked) return;
+    const folderName = picked.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || picked;
+    setAttachments((prev) => [
+      ...prev,
+      { name: folderName, path: picked, kind: 'file' },
+    ]);
+    textareaRef.current?.focus();
+  };
+
+  const triggerMentionFromMenu = () => {
+    setOpenMenu(null);
+    setAtDismissedFor(null);
+    const nextText =
+      !draftText
+        ? '@'
+        : /[\s]$/.test(draftText)
+          ? `${draftText}@`
+          : draftText.endsWith('@')
+            ? draftText
+            : `${draftText} @`;
+    onDraftChange(nextText);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextText.length, nextText.length);
+    });
+  };
+
+  const triggerActionsFromMenu = () => {
+    setOpenMenu(null);
+    setSlashDismissedFor(null);
+    setSlashActiveIndex(0);
+    const nextText = draftText.startsWith('/') ? draftText : `/${draftText.trimStart()}`;
+    onDraftChange(nextText);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextText.length, nextText.length);
+    });
   };
 
   const ingestDroppedFiles = (fileList: FileList | File[]) => {
@@ -1586,7 +1769,7 @@ export const Composer: React.FC<ComposerProps> = ({
       return;
     }
     const trimmed = draftText.trim();
-    if (!trimmed && attachments.length === 0) return;
+    if (!trimmed && attachments.length === 0 && diffComments.length === 0) return;
     if (trimmed === '/compact') {
       onDraftChange('');
       onCompact();
@@ -1641,6 +1824,29 @@ export const Composer: React.FC<ComposerProps> = ({
         return;
       }
     }
+    if (slashSuggestions.length > 0 && !e.nativeEvent.isComposing) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashActiveIndex((idx) => (idx + 1) % slashSuggestions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashActiveIndex((idx) => (idx - 1 + slashSuggestions.length) % slashSuggestions.length);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        const chosen = slashSuggestions[slashActiveIndex] ?? slashSuggestions[0];
+        if (chosen) applySlashCommand(chosen);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashDismissedFor(draftText);
+        return;
+      }
+    }
     const isSendTrigger =
       sendMessageShortcut === 'ctrl+enter'
         ? e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing
@@ -1649,9 +1855,6 @@ export const Composer: React.FC<ComposerProps> = ({
     if (isSendTrigger) {
       e.preventDefault();
       submit();
-    } else if (e.key === 'Tab' && slashSuggestions.length > 0) {
-      e.preventDefault();
-      onDraftChange(`/${slashSuggestions[0].name} `);
     } else if (e.key === 'Escape' && isStreaming) {
       e.preventDefault();
       onAbort();
@@ -1669,6 +1872,8 @@ export const Composer: React.FC<ComposerProps> = ({
       ? '默认模型'
       : activeProvider.displayName;
   const thinkingShort = THINKING_LABELS[thinkingLevel] ?? thinkingLevel;
+  const syncingModel = modelsSyncing && availableModels.length === 0;
+  const modelLabel = syncingModel ? `${activeProvider.displayName} 同步中` : modelShortName;
   const hasQueued = queuedSteering.length > 0 || queuedFollowUp.length > 0;
 
   const thinkingOptions = useMemo(() => {
@@ -1688,8 +1893,25 @@ export const Composer: React.FC<ComposerProps> = ({
     return Array.from(groups.entries());
   }, [filteredModels]);
 
+  const showTelemetryBar = !isNewChat && telemetryEnabled && telemetryMode === 'bar';
+  const showCompactTelemetry = !isNewChat && telemetryEnabled && telemetryMode === 'compact';
+  const telemetryMetrics = useMemo(
+    () =>
+      !isNewChat && telemetryEnabled
+        ? computeSessionTelemetryMetrics({
+            stats,
+            telemetry,
+            turnCount,
+            modelLabel: currentModel?.name || currentModel?.id || modelLabel,
+            isStreaming,
+            liveNow,
+          })
+        : null,
+    [isNewChat, telemetryEnabled, stats, telemetry, turnCount, currentModel, modelLabel, isStreaming, liveNow]
+  );
+
   return (
-    <div className="composer-container">
+    <div className={`composer-container${showTelemetryBar ? '' : ' is-compact-bottom'}`}>
       <div className="composer-inner" ref={containerRef}>
         {pendingDialog && (
           <ExtensionUIDialog
@@ -1811,17 +2033,132 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
         )}
 
-        {/* Antigravity-style `@` Mention Popup (Media @image/@video, Rules & Installed Plugins) */}
+        {/* Antigravity-style `@` Mention Popup (Browse: Rules/Threads, Media & Installed Plugins) */}
         {atMentionItems.length > 0 && (
           <div className="popover-card at-mention-popover">
             {(() => {
-              const mediaSectionItems = atMentionItems.filter((i) => i.kind === 'media');
-              const ruleSectionItems = atMentionItems.filter(
-                (i) => i.kind === 'browse-rules' || i.kind === 'rule'
+              const browseSectionItems = atMentionItems.filter(
+                (i) => i.kind === 'browse-rules' || i.kind === 'browse-threads'
               );
+              const threadSectionItems = atMentionItems.filter((i) => i.kind === 'thread');
+              const ruleSectionItems = atMentionItems.filter((i) => i.kind === 'rule');
+              const mediaSectionItems = atMentionItems.filter((i) => i.kind === 'media');
               const pluginSectionItems = atMentionItems.filter((i) => i.kind === 'plugin');
               return (
                 <>
+                  {browseSectionItems.length > 0 && (
+                    <>
+                      <div className="at-mention-section-label">浏览</div>
+                      {browseSectionItems.map((item) => {
+                        const globalIdx = atMentionItems.indexOf(item);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`at-mention-row ${globalIdx === atActiveIndex ? 'active' : ''}`}
+                            onMouseEnter={() => setAtActiveIndex(globalIdx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              applyAtMention(item);
+                            }}
+                          >
+                            <span className="at-mention-icon">
+                              {item.kind === 'browse-rules' ? (
+                                <BookMarked size={15} strokeWidth={1.8} />
+                              ) : (
+                                <MessageSquare size={15} strokeWidth={1.8} />
+                              )}
+                            </span>
+                            <span className="at-mention-title">{item.title}</span>
+                            <span className="at-mention-desc">{item.subtitle}</span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+                  {threadSectionItems.length > 0 && (
+                    <>
+                      <div className="at-mention-section-label">历史会话</div>
+                      {threadSectionItems.map((item) => {
+                        if (item.kind !== 'thread') return null;
+                        const globalIdx = atMentionItems.indexOf(item);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`at-mention-row ${globalIdx === atActiveIndex ? 'active' : ''}`}
+                            onMouseEnter={() => setAtActiveIndex(globalIdx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              applyAtMention(item);
+                            }}
+                          >
+                            <span className="at-mention-icon">
+                              <MessageSquare size={14.5} strokeWidth={1.8} />
+                            </span>
+                            <span className="at-mention-title">{item.title}</span>
+                            {item.badge && <span className="at-mention-badge">{item.badge}</span>}
+                            <span className="at-mention-desc">{item.subtitle}</span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+                  {ruleSectionItems.length > 0 && (
+                    <>
+                      <div className="at-mention-section-label">规则</div>
+                      {ruleSectionItems.map((item) => {
+                        if (item.kind !== 'rule') return null;
+                        const globalIdx = atMentionItems.indexOf(item);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`at-mention-row ${globalIdx === atActiveIndex ? 'active' : ''}`}
+                            onMouseEnter={() => setAtActiveIndex(globalIdx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              applyAtMention(item);
+                            }}
+                          >
+                            <span className="at-mention-icon">
+                              <Scale size={15} strokeWidth={1.8} />
+                            </span>
+                            <span className="at-mention-title">{item.title}</span>
+                            <span className="at-mention-badge">{item.badge}</span>
+                            <span className="at-mention-desc">{item.subtitle}</span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+                  {pluginSectionItems.length > 0 && (
+                    <>
+                      <div className="at-mention-section-label">插件</div>
+                      {pluginSectionItems.map((item) => {
+                        if (item.kind !== 'plugin') return null;
+                        const globalIdx = atMentionItems.indexOf(item);
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`at-mention-row ${globalIdx === atActiveIndex ? 'active' : ''}`}
+                            onMouseEnter={() => setAtActiveIndex(globalIdx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              applyAtMention(item);
+                            }}
+                          >
+                            <span className="at-mention-icon">
+                              <PluginBrandIcon id={item.pluginId} size={16} />
+                            </span>
+                            <span className="at-mention-title">{item.title}</span>
+                            <span className="at-mention-desc">{item.subtitle}</span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
                   {mediaSectionItems.length > 0 && (
                     <>
                       <div className="at-mention-section-label">媒体生成 · @image &amp; @video</div>
@@ -1854,112 +2191,74 @@ export const Composer: React.FC<ComposerProps> = ({
                       })}
                     </>
                   )}
-                  {ruleSectionItems.length > 0 && (
-                    <>
-                      <div className="at-mention-section-label">规则 · Rules</div>
-                      {ruleSectionItems.map((item) => {
-                        const globalIdx = atMentionItems.indexOf(item);
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            className={`at-mention-row ${globalIdx === atActiveIndex ? 'active' : ''}`}
-                            onMouseEnter={() => setAtActiveIndex(globalIdx)}
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              applyAtMention(item);
-                            }}
-                          >
-                            <span className="at-mention-icon">
-                              {item.kind === 'browse-rules' ? (
-                                <BookMarked size={15} strokeWidth={1.8} />
-                              ) : (
-                                <Scale size={15} strokeWidth={1.8} color="#2563eb" />
-                              )}
-                            </span>
-                            <span className="at-mention-title">{item.title}</span>
-                            {item.kind === 'rule' && (
-                              <span className="at-mention-badge">{item.badge}</span>
-                            )}
-                            <span className="at-mention-desc">{item.subtitle}</span>
-                          </button>
-                        );
-                      })}
-                    </>
-                  )}
-                  {pluginSectionItems.length > 0 && (
-                    <>
-                      <div className="at-mention-section-label">已安装插件 · Plugins</div>
-                      {pluginSectionItems.map((item) => {
-                        if (item.kind !== 'plugin') return null;
-                        const globalIdx = atMentionItems.indexOf(item);
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            className={`at-mention-row ${globalIdx === atActiveIndex ? 'active' : ''}`}
-                            onMouseEnter={() => setAtActiveIndex(globalIdx)}
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              applyAtMention(item);
-                            }}
-                          >
-                            <span className="at-mention-icon">
-                              <PluginBrandIcon id={item.pluginId} size={16} />
-                            </span>
-                            <span className="at-mention-title">{item.title}</span>
-                            <span className="at-mention-desc">{item.subtitle}</span>
-                          </button>
-                        );
-                      })}
-                    </>
-                  )}
                 </>
               );
             })()}
           </div>
         )}
 
-        {/* Slash command autocomplete */}
+        {/* Antigravity-style `/` Actions & Skills Popup (Images 1 & 2) */}
         {slashSuggestions.length > 0 && (
-          <div className="popover-card" style={{ left: 0, width: 340 }}>
-            <div style={{ fontSize: 11, color: '#8b92a1', padding: '4px 8px' }}>
-              命令与已启用 Skills（按 Tab 补全）
-            </div>
-            {slashSuggestions.map((cmd) => (
-              <button
-                key={`${cmd.source}-${cmd.name}`}
-                className="menu-item"
-                onClick={() => {
-                  if (cmd.name === 'review') {
-                    onDraftChange('');
-                    onOpenCodeReview('');
-                  } else {
-                    onDraftChange(`/${cmd.name} `);
-                    textareaRef.current?.focus();
-                  }
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 500 }}>/{cmd.name}</div>
+          <div className="popover-card slash-command-popover" role="listbox" aria-label="可用操作与技能">
+            {slashSuggestions.map((cmd, idx) => {
+              const renderIcon = () => {
+                switch (cmd.builtinIcon) {
+                  case 'btw':
+                    return <MessageSquare size={14.5} strokeWidth={1.8} />;
+                  case 'goal':
+                    return <Timer size={14.5} strokeWidth={1.8} />;
+                  case 'compact':
+                    return <Minimize2 size={14.5} strokeWidth={1.8} />;
+                  case 'schedule':
+                    return <Clock size={14.5} strokeWidth={1.8} />;
+                  case 'browser':
+                    return <Globe size={14.5} strokeWidth={1.8} />;
+                  case 'plan':
+                    return <ListChecks size={14.5} strokeWidth={1.8} />;
+                  case 'grill-me':
+                    return <MessageCircle size={14.5} strokeWidth={1.8} />;
+                  case 'teamwork':
+                    return <Network size={14.5} strokeWidth={1.8} />;
+                  case 'learn':
+                    return <Lightbulb size={14.5} strokeWidth={1.8} />;
+                  case 'boost':
+                    return <Zap size={14.5} strokeWidth={1.8} />;
+                  case 'review':
+                    return <FileSearch size={14.5} strokeWidth={1.8} />;
+                  default:
+                    return cmd.isSkill ? (
+                      <BookOpen size={14.5} strokeWidth={1.8} />
+                    ) : (
+                      <Terminal size={14.5} strokeWidth={1.8} />
+                    );
+                }
+              };
+              return (
+                <button
+                  key={cmd.key}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === slashActiveIndex}
+                  className={`slash-command-row${idx === slashActiveIndex ? ' active' : ''}`}
+                  onMouseEnter={() => setSlashActiveIndex(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySlashCommand(cmd);
+                  }}
+                >
+                  <span className="slash-command-icon" aria-hidden="true">
+                    {renderIcon()}
+                  </span>
+                  <span className="slash-command-name">{cmd.name}</span>
                   {cmd.description && (
-                    <div
-                      style={{
-                        fontSize: 11.5,
-                        color: '#8b92a1',
-                        whiteSpace: 'nowrap',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        maxWidth: 260,
-                      }}
-                    >
-                      {cmd.description}
-                    </div>
+                    <span className="slash-command-desc">{cmd.description}</span>
                   )}
-                </div>
-                <span className="sidebar-brand-pill">{cmd.source}</span>
-              </button>
-            ))}
+                  {cmd.sourceLabel && (
+                    <span className="slash-command-source">{cmd.sourceLabel}</span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         )}
 
@@ -2076,8 +2375,72 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
           )}
 
-          {attachments.length > 0 && (
+          {diffComments.length > 0 && (
+            <div className="composer-diff-comments-bar" role="list" aria-label="待发送的代码本地评论">
+              <span className="composer-diff-comments-title">
+                <MessageSquare size={12.5} aria-hidden="true" />
+                <span>代码评论</span>
+              </span>
+              {diffComments.map((comment) => (
+                <span
+                  key={comment.id}
+                  role="listitem"
+                  className="composer-diff-comment-chip"
+                  title={comment.body}
+                >
+                  <span className="composer-diff-comment-chip-label">
+                    {formatDiffCommentBadge(comment)}
+                  </span>
+                  {onRemoveDiffComment && (
+                    <button
+                      type="button"
+                      className="composer-diff-comment-chip-remove"
+                      aria-label={`移除 ${formatDiffCommentBadge(comment)} 评论`}
+                      onClick={() => onRemoveDiffComment(comment.id)}
+                    >
+                      <X size={11.5} aria-hidden="true" />
+                    </button>
+                  )}
+                </span>
+              ))}
+              {onClearDiffComments && (
+                <button
+                  type="button"
+                  className="composer-diff-comments-clear"
+                  onClick={onClearDiffComments}
+                >
+                  清空
+                </button>
+              )}
+            </div>
+          )}
+
+          {(attachments.length > 0 || (canPickBrowser && browserTarget.selected)) && (
             <div className="composer-attachments">
+              {canPickBrowser && browserTarget.selected && (
+                <span className="attachment-pill is-browser-pill" title={browserTarget.selected.url}>
+                  <button
+                    type="button"
+                    className="attachment-browser-switch"
+                    onClick={() => {
+                      setAddContextView('browser');
+                      setOpenMenu('add-context');
+                    }}
+                  >
+                    <Globe size={12.5} />
+                    <span>{browserTarget.selected.title || browserTarget.selected.url}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="attachment-pill-remove"
+                    onClick={() => void browserTarget.select(null)}
+                    title="解除浏览器标签页绑定"
+                    aria-label="解除浏览器标签页绑定"
+                  >
+                    <X size={12} />
+                  </button>
+                </span>
+              )}
               {(() => {
                 const imageAttachments = attachments.filter((a) => a.kind === 'image' && a.base64);
                 return attachments.map((att, idx) => {
@@ -2118,20 +2481,20 @@ export const Composer: React.FC<ComposerProps> = ({
                       </div>
                     );
                   }
+                  const looksLikeFolder = att.kind === 'file' && !/\.[^./\\]{1,10}$/.test(att.name);
                   return (
-                    <span className="attachment-pill" key={`${att.name}-${idx}`}>
-                      {att.kind === 'image' ? <ImageIcon size={12} /> : <Paperclip size={12} />}
+                    <span className="attachment-pill" key={`${att.name}-${idx}`} title={att.path || att.name}>
+                      {att.kind === 'image' ? (
+                        <ImageIcon size={12} />
+                      ) : looksLikeFolder ? (
+                        <Folder size={12} />
+                      ) : (
+                        <Paperclip size={12} />
+                      )}
                       <span>{att.name}</span>
                       <button
                         type="button"
-                        style={{
-                          border: 'none',
-                          background: 'transparent',
-                          padding: 0,
-                          cursor: 'pointer',
-                          display: 'inline-flex',
-                          color: '#8b92a1',
-                        }}
+                        className="attachment-pill-remove"
                         onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
                       >
                         <X size={12} />
@@ -2347,15 +2710,110 @@ export const Composer: React.FC<ComposerProps> = ({
 
           <div className="composer-toolbar">
             <div className="composer-toolbar-left" style={{ position: 'relative' }}>
-              {(threadId || onDraftBrowserTarget) && <BrowserTargetPicker key={threadId || 'draft'} threadId={threadId} draftTarget={draftBrowserTarget} onDraftTarget={onDraftBrowserTarget} />}
               <button
-                className="icon-btn-sm"
-                onClick={handlePickFiles}
+                type="button"
+                className={`icon-btn-sm${openMenu === 'add-context' ? ' active' : ''}`}
+                data-composer-menu-anchor="add-context"
+                onClick={() => {
+                  if (openMenu === 'add-context') {
+                    setOpenMenu(null);
+                  } else {
+                    setAddContextView('root');
+                    setOpenMenu('add-context');
+                  }
+                }}
                 disabled={disabled}
-                title="附加图片或文件"
+                aria-expanded={openMenu === 'add-context'}
+                aria-label="添加上下文"
+                title="添加上下文（文件、文件夹、提及、操作、浏览器）"
               >
                 <Plus size={16} strokeWidth={2} />
               </button>
+
+              {openMenu === 'add-context' && addContextView === 'root' && (
+                <div
+                  className="popover-card add-context-popover"
+                  data-composer-menu-anchor="add-context"
+                  role="menu"
+                  aria-label="添加上下文"
+                >
+                  <div className="add-context-heading">添加上下文</div>
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      void handlePickFiles();
+                    }}
+                  >
+                    <Paperclip size={14.5} strokeWidth={1.85} />
+                    <span>文件</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      void handlePickFolder();
+                    }}
+                  >
+                    <Folder size={14.5} strokeWidth={1.85} />
+                    <span>文件夹</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    role="menuitem"
+                    onClick={triggerMentionFromMenu}
+                  >
+                    <AtSign size={14.5} strokeWidth={1.85} />
+                    <span>提及</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="add-context-item"
+                    role="menuitem"
+                    onClick={triggerActionsFromMenu}
+                  >
+                    <svg width="14.5" height="14.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="2" y="2" width="12" height="12" rx="2.6" stroke="currentColor" strokeWidth="1.45" />
+                      <path d="M9.6 4.8L6.4 11.2" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+                    </svg>
+                    <span>操作</span>
+                  </button>
+                  {canPickBrowser && (
+                    <button
+                      type="button"
+                      className="add-context-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setAddContextView('browser');
+                        void browserTarget.refresh();
+                      }}
+                    >
+                      <Globe size={14.5} strokeWidth={1.85} />
+                      <span>浏览器</span>
+                      {browserTarget.selected && (
+                        <span className="add-context-badge">已绑定</span>
+                      )}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {openMenu === 'add-context' && addContextView === 'browser' && canPickBrowser && (
+                <BrowserTargetPanel
+                  state={browserTarget.state}
+                  selected={browserTarget.selected}
+                  error={browserTarget.error}
+                  onRefresh={() => void browserTarget.refresh()}
+                  onSelect={browserTarget.select}
+                  onBack={() => setAddContextView('root')}
+                  onClose={() => setOpenMenu(null)}
+                />
+              )}
 
               <ApprovalModePicker
                 variant="composer"
@@ -2366,6 +2824,23 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
 
             <div className="composer-toolbar-right" style={{ position: 'relative' }}>
+              {showCompactTelemetry && telemetryMetrics && (
+                <SessionTelemetryTrigger
+                  metrics={telemetryMetrics}
+                  open={openMenu === 'telemetry'}
+                  disabled={disabled}
+                  onToggle={() => setOpenMenu(openMenu === 'telemetry' ? null : 'telemetry')}
+                />
+              )}
+
+              {showCompactTelemetry && telemetryMetrics && openMenu === 'telemetry' && (
+                <SessionTelemetryPopover
+                  metrics={telemetryMetrics}
+                  isStreaming={isStreaming}
+                  align="right"
+                />
+              )}
+
               {/* Context usage ring */}
               <button
                 className="icon-btn-sm"
@@ -2456,18 +2931,16 @@ export const Composer: React.FC<ComposerProps> = ({
                     setOpenMenu('model');
                   }
                 }}
-                title="切换 CLI 提供方、模型与推理等级"
+                title={`${modelLabel}${thinkingLevel && !syncingModel ? ' · ' + thinkingShort : ''}（切换 CLI 提供方、模型与推理等级）`}
               >
                 <span className="composer-trigger-cli-icon">
                   <CliProviderIcon presetId={activeProvider.presetId} size={13} />
                 </span>
-                <span className="composer-model-trigger-name">
-                  {modelsSyncing && availableModels.length === 0 ? `${activeProvider.displayName} 同步中` : modelShortName}
-                </span>
-                {modelsSyncing && availableModels.length === 0 && (
+                <span className="composer-model-trigger-name">{modelLabel}</span>
+                {syncingModel && (
                   <Loader2 size={11.5} className="spin" style={{ color: '#6b7280' }} />
                 )}
-                {thinkingLevel && !(modelsSyncing && availableModels.length === 0) && (
+                {thinkingLevel && !syncingModel && (
                   <span className="composer-model-trigger-level">{thinkingShort}</span>
                 )}
                 <ChevronUp
@@ -2876,8 +3349,12 @@ export const Composer: React.FC<ComposerProps> = ({
                 </div>
               )}
 
-              {/* Primary Action CTA: Stop (streaming) / Send Arrow (has text or while recording, Image 2) / Blue Voice Wave (empty, Image 1) */}
-              {isStreaming && !draftText.trim() && attachments.length === 0 && voiceStatus === 'idle' ? (
+              {/* Primary Action CTA: Stop (streaming) / Send Arrow (has text, attachments, comments or while recording, Image 2) / Blue Voice Wave (empty, Image 1) */}
+              {isStreaming &&
+              !draftText.trim() &&
+              attachments.length === 0 &&
+              diffComments.length === 0 &&
+              voiceStatus === 'idle' ? (
                 <button
                   className="send-cta-btn stop"
                   onClick={onAbort}
@@ -2885,7 +3362,10 @@ export const Composer: React.FC<ComposerProps> = ({
                 >
                   <Square size={12} fill="#ffffff" />
                 </button>
-              ) : draftText.trim() || attachments.length > 0 || voiceStatus === 'recording' ? (
+              ) : draftText.trim() ||
+                attachments.length > 0 ||
+                diffComments.length > 0 ||
+                voiceStatus === 'recording' ? (
                 <button
                   className="send-cta-btn blue"
                   disabled={disabled}
@@ -2925,48 +3405,22 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
         </div>
 
-        {!isNewChat && (() => {
-          const turns = Math.max(stats?.userMessages ?? 0, turnCount);
-          const liveReplyMs =
-            isStreaming && telemetry?.requestStartedAt != null
-              ? Math.max(0, liveNow - telemetry.requestStartedAt)
-              : telemetry?.replyDurationMs;
-          const ttftLabel = formatSeconds1(telemetry?.ttftMs);
-          const replyLabel = formatSeconds1(liveReplyMs);
-          const streamTps =
-            telemetry?.streamTokPerSec != null && telemetry.streamTokPerSec > 0
-              ? `≈${telemetry.streamTokPerSec} tok/s`
-              : '—';
-          const avgTps =
-            telemetry?.avgTokPerSec != null && telemetry.avgTokPerSec > 0
-              ? `≈${telemetry.avgTokPerSec} tok/s`
-              : '—';
-
-          const inputRaw = stats?.tokens?.input ?? 0;
-          const cacheReadRaw = stats?.tokens?.cacheRead ?? 0;
-          const totalInput = inputRaw + cacheReadRaw;
-          const outputRaw = stats?.tokens?.output ?? 0;
-          const cacheHitPct =
-            totalInput > 0 ? Math.round((cacheReadRaw / totalInput) * 100) : 0;
-
-          return (
-            <div className="composer-telemetry-bar">
-              <div className="composer-telemetry-items">
-                <span>{turns} 轮</span>
-                <span className="composer-telemetry-sep">|</span>
-                <span title="首 token 以桌面端收到首段输出为准。均速按当前会话已采到的有效流式区间加权，不计工具等待；暂无有效样本时显示 —。">
-                  首 token {ttftLabel} · 回复 {replyLabel} · 流式 {streamTps} · 均速 {avgTps}
-                </span>
-                <span className="composer-telemetry-sep">|</span>
-                <span>缓存命中 {cacheHitPct}%</span>
-                <span className="composer-telemetry-sep">|</span>
-                <span>
-                  输入 {formatCompactTok(totalInput)} tok · 输出 {formatCompactTok(outputRaw)} tok
-                </span>
-              </div>
-            </div>
-          );
-        })()}
+        {showTelemetryBar && telemetryMetrics && (
+          <div className="composer-telemetry-bar-anchor">
+            {openMenu === 'telemetry' && (
+              <SessionTelemetryPopover
+                metrics={telemetryMetrics}
+                isStreaming={isStreaming}
+                align="center"
+              />
+            )}
+            <SessionTelemetryBar
+              metrics={telemetryMetrics}
+              open={openMenu === 'telemetry'}
+              onToggle={() => setOpenMenu(openMenu === 'telemetry' ? null : 'telemetry')}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

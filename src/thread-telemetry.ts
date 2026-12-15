@@ -3,6 +3,7 @@ import type { ThreadTelemetry } from './types/pi';
 const MIN_SAMPLE_MS = 300;
 const MIN_SAMPLE_CHARS = 8;
 const ESTIMATED_CHARS_PER_TOKEN = 2.4;
+const MAX_TELEMETRY_HISTORY = 16;
 
 function rate(chars: number, ms: number): number | undefined {
   return ms >= MIN_SAMPLE_MS && chars >= MIN_SAMPLE_CHARS
@@ -16,6 +17,8 @@ export function startTelemetry(now: number, prev?: ThreadTelemetry): ThreadTelem
     totalSampleChars: prev?.totalSampleChars,
     totalSampleMs: prev?.totalSampleMs,
     avgTokPerSec: prev?.avgTokPerSec,
+    peakTokPerSec: prev?.peakTokPerSec,
+    history: prev?.history,
   };
 }
 
@@ -36,6 +39,9 @@ export function recordStreamDelta(prev: ThreadTelemetry, now: number, chars: num
         (prev.totalSampleChars ?? 0) + (prev.turnSampleChars ?? 0) + windowChars,
         (prev.totalSampleMs ?? 0) + (prev.turnSampleMs ?? 0) + sampleMs
       );
+  const peakTokPerSec = windowRate != null
+    ? Math.max(prev.peakTokPerSec ?? 0, windowRate)
+    : prev.peakTokPerSec;
   return {
     ...prev,
     firstTokenAt,
@@ -45,6 +51,7 @@ export function recordStreamDelta(prev: ThreadTelemetry, now: number, chars: num
     windowChars,
     streamTokPerSec: windowRate ?? prev.streamTokPerSec,
     avgTokPerSec,
+    peakTokPerSec,
   };
 }
 
@@ -63,18 +70,46 @@ export function closeStreamWindow(prev: ThreadTelemetry): ThreadTelemetry {
   };
 }
 
-export function settleTelemetry(now: number, prev?: ThreadTelemetry): ThreadTelemetry | undefined {
+export function settleTelemetry(
+  now: number,
+  prev?: ThreadTelemetry,
+  meta?: { cacheHitPct?: number }
+): ThreadTelemetry | undefined {
   if (!prev || prev.requestStartedAt == null || prev.completedAt != null) return prev;
   const closed = closeStreamWindow(prev);
   const totalSampleChars = (closed.totalSampleChars ?? 0) + (closed.turnSampleChars ?? 0);
   const totalSampleMs = (closed.totalSampleMs ?? 0) + (closed.turnSampleMs ?? 0);
+  const replyDurationMs = Math.max(0, now - prev.requestStartedAt);
+  const roundRate = rate(closed.turnSampleChars ?? 0, closed.turnSampleMs ?? 0);
+  const peakTokPerSec = roundRate != null
+    ? Math.max(closed.peakTokPerSec ?? 0, roundRate)
+    : closed.peakTokPerSec;
+  const prevHistory = closed.history ?? [];
+  const nextHistory = roundRate != null
+    ? [
+        ...prevHistory,
+        {
+          tokPerSec: roundRate,
+          ...(meta?.cacheHitPct != null && Number.isFinite(meta.cacheHitPct)
+            ? { cacheHitPct: Math.max(0, Math.min(100, Math.round(meta.cacheHitPct))) }
+            : {}),
+          ...(closed.ttftMs != null ? { ttftMs: closed.ttftMs } : {}),
+          replyDurationMs,
+        },
+      ].slice(-MAX_TELEMETRY_HISTORY)
+    : prevHistory.length > 0
+      ? prevHistory
+      : undefined;
+
   return {
     ...closed,
     completedAt: now,
-    replyDurationMs: Math.max(0, now - prev.requestStartedAt),
-    streamTokPerSec: rate(closed.turnSampleChars ?? 0, closed.turnSampleMs ?? 0),
+    replyDurationMs,
+    streamTokPerSec: roundRate,
     totalSampleChars,
     totalSampleMs,
     avgTokPerSec: rate(totalSampleChars, totalSampleMs),
+    peakTokPerSec,
+    history: nextHistory,
   };
 }
